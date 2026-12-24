@@ -94,6 +94,28 @@ impl Disposition {
         }
     }
 
+    /// What the status line says of it, without the path, which that line can be
+    /// too short for (`format_trace_notice`, `app_commands.zig:138-160
+    /// @1790ba8e6`): `None` for a report that was not written.
+    pub fn note(&self) -> Option<&'static str> {
+        match self {
+            Self::Copied(_) => Some(COPIED),
+            Self::CopyFailed(_) => {
+                Some("Clipboard copy failed. Trace saved. Review and redact it before sharing.")
+            }
+            Self::Saved(_) => Some("Trace saved. Review and redact it before sharing."),
+            Self::Unavailable => None,
+        }
+    }
+
+    /// The file of a report the clipboard does not hold.
+    pub fn uncopied(&self) -> Option<&Path> {
+        match self {
+            Self::CopyFailed(path) | Self::Saved(path) => Some(path),
+            Self::Copied(_) | Self::Unavailable => None,
+        }
+    }
+
     /// Whether it is said as an error: a copy that failed and a report that
     /// was never written are, the other two are not (`app_commands.zig:655-658`).
     pub fn failed(&self) -> bool {
@@ -3600,6 +3622,7 @@ pub(crate) mod tests {
                     output_tokens: Some(40),
                     turn_output_tokens: None,
                     counted: None,
+                    call: None,
                 },
                 SessionEvent::TurnConcluded {
                     outcome: TurnConclusion::Interrupted {

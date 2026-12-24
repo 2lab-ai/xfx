@@ -70,7 +70,9 @@ impl Tone {
     pub(crate) fn label(self, palette: Palette) -> &'static str {
         match self {
             Tone::Neutral | Tone::Information => palette.notice_topic(),
-            Tone::Success | Tone::Warning | Tone::Error => palette.notice_label(),
+            Tone::Success => palette.success(),
+            Tone::Warning => palette.warning(),
+            Tone::Error => palette.danger(),
             Tone::Cancelled => palette.dim(),
         }
     }
@@ -87,7 +89,7 @@ impl Tone {
 pub(crate) struct Notice {
     pub(crate) tone: Tone,
     /// What the notice is about, without the colon. Empty for a notice that is
-    /// only its body (`✗ usage: /rename <title>` is an error with no topic).
+    /// only its body (`✗ usage: /rename [title]` is an error with no topic).
     pub(crate) topic: String,
     /// What it says. A line break in it is a row of its own, written two
     /// columns in from the glyph.
@@ -105,6 +107,10 @@ impl Notice {
 
     pub(crate) fn neutral(topic: impl Into<String>, body: impl Into<String>) -> Self {
         Self::new(Tone::Neutral, topic, body)
+    }
+
+    pub(crate) fn information(topic: impl Into<String>, body: impl Into<String>) -> Self {
+        Self::new(Tone::Information, topic, body)
     }
 
     pub(crate) fn warning(topic: impl Into<String>, body: impl Into<String>) -> Self {
@@ -168,6 +174,7 @@ pub(crate) fn unattributed(text: &str) -> &str {
 mod tests {
     use super::super::theme::Mode;
     use super::*;
+    use crate::tui::theme::{drawn, under};
 
     #[test]
     fn every_tone_leads_with_upstreams_glyph() {
@@ -197,10 +204,10 @@ mod tests {
             Notice::error("command", "Unknown command. Try /help.").text(),
             "\u{2717} command: Unknown command. Try /help."
         );
-        // `fx-basic-40x120-rename-empty.txt`: `✗ usage: /rename <title>`.
+        // `fx-basic-40x120-rename-empty.txt`: `✗ usage: /rename [title]`.
         assert_eq!(
-            Notice::error("", "usage: /rename <title>").text(),
-            "\u{2717} usage: /rename <title>"
+            Notice::error("", "usage: /rename [title]").text(),
+            "\u{2717} usage: /rename [title]"
         );
         assert_eq!(
             Notice::neutral("status", "model=a\nhistory_turns=0\n").text(),
@@ -227,13 +234,14 @@ mod tests {
             (Tone::Cancelled, 245, 247),
         ] {
             for (palette, grey) in [(dark, on_dark), (light, on_light)] {
+                under(palette.mode, ());
                 assert_eq!(
-                    tone.label(palette),
+                    drawn(tone.label(palette)),
                     format!("\u{1b}[38;5;{grey}m"),
                     "{tone:?} topic"
                 );
                 assert_eq!(
-                    tone.mark(palette),
+                    drawn(&tone.mark(palette)),
                     format!("\u{1b}[38;5;{grey}m\u{1b}[1m"),
                     "{tone:?} mark"
                 );

@@ -139,8 +139,15 @@ pub(crate) struct Styles {
     pub quiet: &'static str,
     /// The always-scope and a command question's hint (`dim_style`).
     pub dim: &'static str,
-    /// A changed line and the `+N  -N` counts (`diff_added_style`).
-    pub diff: &'static str,
+    /// An added line and the `+N` count (`diff_added_style`).
+    pub added: &'static str,
+    /// A removed one and the `-N` (`diff_removed_style`).
+    pub removed: &'static str,
+    /// Over the number and the sign of each, where a picked theme colours them
+    /// (`diff_added_marker_style`, `diff_removed_marker_style`,
+    /// `approval_screen.zig:1628-1650@v0.0.21`).
+    pub added_sign: &'static str,
+    pub removed_sign: &'static str,
     /// The dotted rule above the header (`divider_style`).
     pub rule: &'static str,
     /// The draft's one-cell caret (`ESC[7m`, `approval_ui.zig:1662`, `:1679`).
@@ -156,7 +163,10 @@ impl Styles {
         strong: "",
         quiet: "",
         dim: "",
-        diff: "",
+        added: "",
+        removed: "",
+        added_sign: "",
+        removed_sign: "",
         rule: "",
         reverse: "",
         reset: "",
@@ -169,7 +179,10 @@ impl Styles {
             strong: palette.strong(),
             quiet: palette.statusline(),
             dim: palette.dim(),
-            diff: palette.diff(),
+            added: palette.added(),
+            removed: palette.removed(),
+            added_sign: palette.added_sign(),
+            removed_sign: palette.removed_sign(),
             rule: palette.divider(),
             reverse: palette.reverse(),
             reset: palette.reset(),
@@ -535,8 +548,8 @@ impl Review {
         for line in &self.lines {
             let (number, sign, style, text) = match line {
                 Line::Context(number, text) => (Some(*number), " ", styles.quiet, text.clone()),
-                Line::Added(number, text) => (Some(*number), "+", styles.diff, text.clone()),
-                Line::Removed(number, text) => (Some(*number), "-", styles.diff, text.clone()),
+                Line::Added(number, text) => (Some(*number), "+", styles.added, text.clone()),
+                Line::Removed(number, text) => (Some(*number), "-", styles.removed, text.clone()),
                 Line::Elided(count) => (
                     None,
                     "⋯",
@@ -553,6 +566,11 @@ impl Review {
                     continue;
                 }
             };
+            let mark = match line {
+                Line::Added(..) => styles.added_sign,
+                Line::Removed(..) => styles.removed_sign,
+                _ => "",
+            };
             let segments = safe_rows(&text, budget);
             for (index, segment) in segments.iter().enumerate() {
                 let row = if index == 0 {
@@ -560,8 +578,8 @@ impl Review {
                     format!(
                         "{}{} {} {}",
                         " ".repeat(INSET + number_width - number.len()),
-                        styles.run(styles.quiet, &number),
-                        styles.run(style, sign),
+                        styles.run(&[styles.quiet, mark].concat(), &number),
+                        styles.run(&[style, mark].concat(), sign),
                         styles.run(style, segment)
                     )
                 } else {
@@ -599,8 +617,8 @@ pub(crate) fn header(kind: Kind, review: Option<&Review>, cols: u16, styles: &St
         right_cells += 3 + added.len() + 2 + removed.len();
         right = format!(
             "{right} · {}  {}",
-            styles.run(styles.diff, &added),
-            styles.run(styles.diff, &removed)
+            styles.run(styles.added, &added),
+            styles.run(styles.removed, &removed)
         );
     }
     let title_cells = super::wrap::width(title) as usize;
@@ -696,15 +714,23 @@ pub(crate) fn subject_rows(
                     (request.target.as_str(), None, ".")
                 }
             };
-            let shell = shell
-                .map(|shell| format!(" shell={shell}"))
-                .unwrap_or_default();
             let mut rows = vec![styles.finish(
                 &format!("{inset}{}", styles.run(styles.bold, COMMAND_QUESTION)),
                 cols,
             )];
             rows.extend(why_rows(request, cols, styles).unwrap_or_else(|| vec![blank()]));
-            let text = format!("# terminal.exec{shell} cwd={cwd}\n{command}");
+            // In words, as upstream's (`writeApprovalDisplay`,
+            // `command_environment.zig:284-292@1790ba8e6`), and only a folder
+            // that is not the workspace's own is named.
+            let runs = match shell {
+                Some(shell) => format!("in {shell}"),
+                None => "without a shell".to_string(),
+            };
+            let folder = match cwd {
+                "." => String::new(),
+                cwd => format!(", in the folder {cwd}"),
+            };
+            let text = format!("# runs {runs}{folder}\n{command}");
             let segments = command_rows(&text, cols.saturating_sub(4).max(1));
             for (index, segment) in segments.iter().enumerate() {
                 let lead = if index == 0 { "  $ " } else { "    " };
@@ -1584,14 +1610,12 @@ fn names_code_point(code: u32) -> bool {
 /// * **The longest run of tokens that fits** (`prefixTerminalSafeByWidth`,
 ///   `text_utils.zig:294-310`): a `\xNN` or `\u{…}` is one token, so a
 ///   spelled control is never split across two rows; it goes down whole.
-/// * **Cut back to the last space inside the width, when that is shorter**
-///   (`wrapCutIgnoringAnsi`, `display_width.zig:354-374`) -- and not a space
-///   at the row's very start. The width is measured to the margin, not to the
-///   end of the tokens that fit, so a word that ends exactly at the margin
-///   goes down with the space before it when another space is in front of it.
-/// * **Every blank after the cut is dropped** (`trimBreakWhitespace`), so a
-///   continuation row never begins with one; the blanks before the cut stay on
-///   the row they end, painted as the command is.
+/// * **Cut back to the last word that is whole on the row**
+///   (`wrapCutIgnoringAnsi`, `display_width.zig:809-844@1790ba8e6`): one that
+///   ends exactly at the margin stays, and a space at the row's very start is
+///   no cut.
+/// * **The blanks at the cut are on neither row**, so a continuation row never
+///   begins with one.
 ///
 /// A token wider than the whole row is a row of its own (upstream refuses such
 /// a command, `error.CommandDoesNotFit`; the narrowest band xfx lays out
@@ -1610,7 +1634,7 @@ pub(crate) fn command_rows(text: &str, content: u16) -> Vec<String> {
             let hard = token_prefix(rest, content);
             let segment = if hard < rest.len() {
                 match soft_cut(rest, content) {
-                    soft if soft > 0 && soft < hard => soft,
+                    soft if soft > 0 && soft <= hard => soft,
                     _ => hard,
                 }
             } else {
@@ -1671,10 +1695,11 @@ fn token_len(text: &str) -> usize {
 }
 
 /// Where `line` is cut by its spaces within `content` cells
-/// (`wrapCutIgnoringAnsi`, `display_width.zig:354-374`): the prefix that fits
-/// is measured cluster by cluster to the margin, and the cut is before the
-/// last space in it when that space is past the first byte -- else the prefix
-/// itself, or the whole line when all of it fits.
+/// (`wrapCutIgnoringAnsi`, `display_width.zig:809-844@1790ba8e6`): the prefix
+/// that fits is measured cluster by cluster to the margin, and the cut is after
+/// the word that ends there, or after the last word before a space in it when
+/// that space is past the first byte -- else the prefix itself, or the whole
+/// line when all of it fits.
 fn soft_cut(line: &str, content: u16) -> usize {
     let mut used = 0u16;
     let mut fits = line.len();
@@ -1682,25 +1707,29 @@ fn soft_cut(line: &str, content: u16) -> usize {
     for painted in super::wrap::painting(line) {
         let at = painted.end - painted.cluster.len();
         let cells = super::wrap::cluster_width(painted.cluster);
+        if matches!(painted.cluster.as_bytes().first(), Some(b' ' | b'\t')) {
+            space = Some(at);
+        }
         // `used` never passes `content`: a cluster is only counted when it fits.
         if cells > content - used {
             fits = at;
             break;
         }
         used += cells;
-        if matches!(painted.cluster.as_bytes().first(), Some(b' ' | b'\t')) {
-            space = Some(at);
-        }
     }
     if fits == line.len() {
         return fits;
     }
-    space.filter(|at| *at > 0).unwrap_or(fits)
+    match space.map(|at| line[..at].trim_end_matches([' ', '\t']).len()) {
+        Some(word) if word > 0 => word,
+        _ => fits,
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tui::theme::Drawn as _;
 
     fn diff(before: &str, after: &str) -> ApprovalDiff {
         ApprovalDiff {
@@ -1868,7 +1897,7 @@ mod tests {
             [
                 "  Would you like to run the following command?",
                 "",
-                "  $ # terminal.exec shell=/bin/bash cwd=.",
+                "  $ # runs in /bin/bash",
                 "    echo hi > out.txt && cat out.txt",
             ]
         );
@@ -1879,7 +1908,21 @@ mod tests {
             subject_rows(Kind::Command, &held, 120, &Styles::PLAIN)[1..3],
             [
                 "  Auto mode asks because it changes the filesystem.",
-                "  $ # terminal.exec shell=/bin/bash cwd=.",
+                "  $ # runs in /bin/bash",
+            ]
+        );
+        // One in no shell, and one in another folder than the workspace's.
+        let mut plain = request.clone();
+        plain.subject = ApprovalSubject::Command {
+            command: "ls".into(),
+            shell: None,
+            cwd: "sub/dir".into(),
+        };
+        assert_eq!(
+            subject_rows(Kind::Command, &plain, 120, &Styles::PLAIN)[2..],
+            [
+                "  $ # runs without a shell, in the folder sub/dir",
+                "    ls"
             ]
         );
         let mut long = request.clone();
@@ -1894,15 +1937,16 @@ mod tests {
     }
 
     #[test]
-    fn a_command_word_that_ends_at_the_margin_goes_down_with_the_space_before_it() {
-        // `CommandSegmentIterator` (`approval_ui.zig:290-330`): the tokens
-        // that fit end at the margin, the cut is back at the last space inside
-        // the width, and the word that filled the row starts the next one --
-        // fx's `cmd-wrap` receipt, `... past the margin` / `eeeeeeeeeeeee goes
-        // down`. The composer's wrap kept the word and hung the space.
-        assert_eq!(command_rows("aa bbbbbbbbb cc", 12), ["aa", "bbbbbbbbb cc"]);
-        // Every blank after the cut is dropped, and the one before it kept.
-        assert_eq!(command_rows("aaaa    bbbb", 6), ["aaaa ", "bbbb"]);
+    fn a_command_word_that_ends_at_the_margin_stays_on_its_row() {
+        // `CommandSegmentIterator` (`approval_ui.zig:335-363@1790ba8e6`): fx's
+        // `cmd-wrap` receipt, `... past the margin eeeeeeeeeeeee` / `goes down`.
+        assert_eq!(command_rows("aa bbbbbbbbb cc", 12), ["aa bbbbbbbbb", "cc"]);
+        assert_eq!(
+            command_rows("aa bbbbbbbbbb cc", 12),
+            ["aa", "bbbbbbbbbb", "cc"]
+        );
+        // The blanks at the cut are on neither row.
+        assert_eq!(command_rows("aaaa    bbbb", 6), ["aaaa", "bbbb"]);
         // A space at the row's very start is not a cut.
         assert_eq!(command_rows(" bbbbbbb", 6), [" bbbbb", "bb"]);
     }
@@ -2975,7 +3019,7 @@ mod tests {
             caret: Some((0, 12)),
         };
         assert_eq!(
-            choice_rows(Kind::Edit, 0, true, Some(&typed), 3, 120, &styles).0,
+            choice_rows(Kind::Edit, 0, true, Some(&typed), 3, 120, &styles).0.drawn(),
             ["  \u{1b}[1;38;5;255m❯ 1  Apply once, \u{1b}[0m\u{1b}[1;38;5;255muse capitals\u{1b}[0m\u{1b}[1;38;5;255m\u{1b}[7m \u{1b}[0m"]
         );
         let open = Block {
@@ -2984,7 +3028,7 @@ mod tests {
             caret: Some((0, 0)),
         };
         assert_eq!(
-            choice_rows(Kind::Edit, 0, true, Some(&open), 3, 120, &styles).0,
+            choice_rows(Kind::Edit, 0, true, Some(&open), 3, 120, &styles).0.drawn(),
             ["  \u{1b}[1;38;5;255m❯ 1  Apply once, \u{1b}[0m\u{1b}[0m\u{1b}[38;5;245m\u{1b}[7ma\u{1b}[0m\u{1b}[38;5;245mnd tell xfx what to do next\u{1b}[0m"]
         );
         // A caret inside the draft reverses the character under it.
@@ -2994,10 +3038,41 @@ mod tests {
             caret: Some((0, 4)),
         };
         assert!(
-            choice_rows(Kind::Edit, 0, true, Some(&inside), 3, 120, &styles).0[0].contains(
-                "use \u{1b}[0m\u{1b}[1;38;5;255m\u{1b}[7mc\u{1b}[0m\u{1b}[1;38;5;255mapitals"
-            )
+            choice_rows(Kind::Edit, 0, true, Some(&inside), 3, 120, &styles)
+                .0
+                .drawn()[0]
+                .contains(
+                    "use \u{1b}[0m\u{1b}[1;38;5;255m\u{1b}[7mc\u{1b}[0m\u{1b}[1;38;5;255mapitals"
+                )
         );
+    }
+
+    #[test]
+    fn a_picked_theme_colours_the_number_and_the_sign_of_a_changed_line() {
+        // fx v0.0.21 under `geist` (`v1-theme-review` `edit`): the number, the
+        // sign and the text of a changed line in the diff's colour, a kept
+        // line's in the statusline's.
+        use crate::tui::theme::{show, Look, Mode};
+        let geist = crate::tui::theme_colours::shipped("geist", Mode::Dark).expect("it ships");
+        show(Look::of(&geist, true, true));
+        let styles = Styles::of(&Palette { mode: Mode::Dark });
+        let rows = Review::of_diff(&diff("a\nb\n", "a\nc\n")).rows(120, &styles);
+        let rows: Vec<String> = rows.into_iter().map(|(row, _)| row).collect();
+        let (red, green, quiet) = ("255;97;102", "98;192;115", "161;161;161");
+        for (row, ink, cells) in [
+            (&rows[0], quiet, ["1", "a"]),
+            (&rows[1], red, ["2", "-"]),
+            (&rows[2], green, ["2", "+"]),
+        ] {
+            let row = row.clone().drawn();
+            for cell in cells {
+                let at = row.find(&format!("m{cell}")).expect(cell);
+                assert!(
+                    row[..=at].ends_with(&format!("38;2;{ink}m")),
+                    "{cell}: {row:?}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -3008,9 +3083,13 @@ mod tests {
         let styles = Styles::of(&Palette {
             mode: super::super::theme::Mode::Dark,
         });
-        let marked = choice_rows(Kind::Edit, 0, true, None, 0, 120, &styles).0;
+        let marked = choice_rows(Kind::Edit, 0, true, None, 0, 120, &styles)
+            .0
+            .drawn();
         assert_eq!(marked, ["  \u{1b}[1;38;5;255m❯ 1  Apply once\u{1b}[0m"]);
-        let other = choice_rows(Kind::Edit, 1, false, None, 0, 120, &styles).0;
+        let other = choice_rows(Kind::Edit, 1, false, None, 0, 120, &styles)
+            .0
+            .drawn();
         assert_eq!(
             other,
             ["    \u{1b}[38;5;245m2\u{1b}[0m  Apply + allow future edits to this file for this session"]
@@ -3018,12 +3097,12 @@ mod tests {
         let review = Review::of_diff(&diff("a\n", "b\n"));
         let rows = review.rows(120, &styles);
         assert_eq!(
-            rows[1].0,
+            rows[1].0.clone().drawn(),
             "      \u{1b}[38;5;245m1\u{1b}[0m \u{1b}[38;5;252m+\u{1b}[0m \u{1b}[38;5;252mb\u{1b}[0m"
         );
         assert!(rows[1].1, "an added line is not part of the change");
         assert_eq!(
-            hint(Kind::Command, true, false, 120, &styles),
+            hint(Kind::Command, true, false, 120, &styles).drawn(),
             "\u{1b}[38;5;245m1–3 choose now    ↑↓ options    tab amend    enter confirm    esc cancel\u{1b}[0m"
         );
     }

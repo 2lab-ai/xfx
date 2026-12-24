@@ -64,12 +64,28 @@ const SETTLED_IN: Duration = Duration::from_secs(10);
 /// `managed_execution.zig:88-91@v0.0.21`).
 const STEERED_GRACE: Duration = Duration::from_secs(1);
 
-/// What the guard runs. It ignores what a terminal, a `kill 0` in the command
-/// or a stop sends the group, and waits for the end of its input. That end is
-/// xfx's: the command is asked to stop, and killed a second later with
-/// whatever it started. The guard is in the group and goes with it.
-const GUARD: &str = "trap '' HUP INT QUIT TERM TSTP TTIN TTOU PIPE ALRM USR1 USR2; \
-                     read -r _; kill -TERM 0; sleep 1; kill -KILL 0";
+/// What a terminal, a `kill 0` in the command or a stop sends the group, and the
+/// guard ignores: from before its `exec`, because the command starts next and a
+/// `trap` is not there until the shell has read it.
+#[cfg(unix)]
+const GUARD_IGNORES: [libc::c_int; 11] = [
+    libc::SIGHUP,
+    libc::SIGINT,
+    libc::SIGQUIT,
+    libc::SIGTERM,
+    libc::SIGTSTP,
+    libc::SIGTTIN,
+    libc::SIGTTOU,
+    libc::SIGPIPE,
+    libc::SIGALRM,
+    libc::SIGUSR1,
+    libc::SIGUSR2,
+];
+
+/// What the guard runs. It waits for the end of its input, which is xfx's: the
+/// command is asked to stop, and killed a second later with whatever it
+/// started. The guard is in the group and goes with it.
+const GUARD: &str = "read -r _; kill -TERM 0; sleep 1; kill -KILL 0";
 
 /// The commands of one conversation.
 #[derive(Default)]
@@ -526,6 +542,7 @@ fn guard() -> io::Result<Child> {
     {
         use std::os::unix::process::CommandExt;
         command.process_group(0);
+        crate::process::ignoring(&mut command, &GUARD_IGNORES);
     }
     crate::process::spawn(&mut command)
 }
@@ -631,6 +648,29 @@ mod tests {
         let status = child.wait().expect("a status");
         assert_eq!(terminal::ended(status), Ending::Signalled(libc::SIGKILL));
         guard.wait().expect("a status");
+    }
+
+    /// A command's first instruction can be a `kill 0`, and nothing says that
+    /// the guard's shell has read a line by then.
+    #[test]
+    fn a_guard_ignores_what_its_group_is_sent_from_its_first_moment() {
+        for signal in GUARD_IGNORES {
+            let mut guard = guard().expect("a guard");
+            let group = rustix::process::Pid::from_raw(guard.id() as i32).expect("a group");
+            // SAFETY: `kill` takes two numbers; the group is this guard's own.
+            assert_eq!(
+                unsafe { libc::kill(-group.as_raw_nonzero().get(), signal) },
+                0
+            );
+            // Its answer to the end of its input: it was there to give one.
+            drop(guard.stdin.take());
+            let status = guard.wait().expect("a status");
+            assert_eq!(
+                terminal::ended(status),
+                Ending::Signalled(libc::SIGKILL),
+                "signal {signal}"
+            );
+        }
     }
 
     #[test]

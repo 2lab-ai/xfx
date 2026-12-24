@@ -467,6 +467,7 @@ pub(crate) fn key_help(cols: u16) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tui::theme::Drawn as _;
 
     use super::super::theme::Mode;
 
@@ -522,7 +523,7 @@ mod tests {
     fn it_lists_the_default_then_the_rows_levels_with_the_one_in_use_marked() {
         // `new:effort-menu/menu` at 40x120: the title, a gap, five levels.
         let menu = astra(&Effort::Auto);
-        let rows = menu.rows(120, menu.height(40, 0), PALETTE);
+        let rows = menu.rows(120, menu.height(40, 0), PALETTE).drawn();
         let shown: Vec<String> = rows.iter().map(|row| plain(row)).collect();
         assert_eq!(
             shown,

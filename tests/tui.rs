@@ -761,8 +761,7 @@ fn the_tui_positively_enters_raw_mode_and_owns_the_normal_buffer() {
 
     assert_raw(modes(&pty));
 
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    assert_eq!(session.leave().code(), Some(0));
 
     // Read after the child was reaped and the pty drained, because the three
     // claims below are about bytes the TUI must *never* write and a snapshot
@@ -803,8 +802,7 @@ fn a_normal_exit_gives_the_terminal_back_byte_for_byte() {
     // session that had nothing to clear -- which is the *next* test.
     session.wait_for(FRAME_END);
 
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    assert_eq!(session.leave().code(), Some(0));
 
     assert_eq!(before, modes(&pty), "the terminal was left changed");
     let text = session.settled_text();
@@ -918,7 +916,7 @@ fn the_session_reports_its_status_between_frames_and_clears_it_on_the_way_out() 
     assert_eq!(text.matches(STATUS).count(), 1, "{text:?}");
 
     session.type_bytes(b"say the marker\r");
-    session.wait_for("MARKER-STATUS");
+    session.wait_for_answer("MARKER-STATUS");
     wait_for_the_turn_to_conclude(&sandbox);
     let text = session.wait_for(STATUS_DONE);
     let reports: Vec<&str> = text
@@ -947,8 +945,7 @@ fn the_session_reports_its_status_between_frames_and_clears_it_on_the_way_out() 
         );
     }
 
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    assert_eq!(session.leave().code(), Some(0));
     let text = session.settled_text();
     nothing_reported_after(&text, RESTORE);
 }
@@ -970,10 +967,12 @@ fn an_ask_on_a_terminal_reports_no_program_status() {
     let text = session.settled_text();
     assert!(text.contains("MARKER-ASKED"), "the answer: {text:?}");
     // It asks for paste marks while it runs, once, and gives them back last, as
-    // `fx ask` does (`beginRunPasteMode`, `cli_ask.zig@v0.0.21`). Nothing else.
+    // `fx ask` does (`beginRunPasteMode`, `cli_ask.zig@v0.0.21`) -- twice, for a
+    // Ctrl-C can make the system drop the first. Nothing else.
     let inside = text
         .strip_prefix("\u{1b}[?2004h")
         .and_then(|text| text.strip_suffix("\u{1b}[?2004l"))
+        .map(|text| text.trim_end_matches("\u{1b}[?2004l"))
         .unwrap_or_else(|| panic!("the paste marks are not around the run: {text:?}"));
     assert!(!inside.contains("\u{1b}[?2004"), "{text:?}");
     assert_no_mode_bytes(inside);
@@ -994,7 +993,7 @@ fn quit_after_a_conversation_names_the_session_and_resume_continues_it() {
     let mut first = Session::spawn_without_taking_the_terminal(&pty, tui_with(&sandbox, &gateway));
     first.wait_for(READY);
     first.type_bytes(b"first question alpha\r");
-    first.wait_for("MARKER-FIRST");
+    first.wait_for_answer("MARKER-FIRST");
     wait_for_the_turn_to_conclude(&sandbox);
     first.type_bytes(b"/quit\r");
     assert_eq!(first.wait_exit().code(), Some(0));
@@ -1027,7 +1026,7 @@ fn quit_after_a_conversation_names_the_session_and_resume_continues_it() {
     // And the saved turn is on the screen under it, as upstream replays one
     // (`replayHistoryToSinkIncremental`, `app_session_runtime.zig:4753-4810`):
     // its card and its answer, with no welcome line above them.
-    let replayed = second.wait_for("MARKER-FIRST");
+    let replayed = second.wait_for_answer("MARKER-FIRST");
     assert!(
         replayed.contains("first question alpha"),
         "the saved prompt was not replayed: {replayed:?}"
@@ -1037,7 +1036,7 @@ fn quit_after_a_conversation_names_the_session_and_resume_continues_it() {
         "a resumed launch wrote the welcome line: {replayed:?}"
     );
     second.type_bytes(b"second question beta\r");
-    second.wait_for("MARKER-SECOND");
+    second.wait_for_answer("MARKER-SECOND");
     let sent = user_messages(&gateway.requests()[1].json());
     assert_eq!(
         sent,
@@ -1057,8 +1056,7 @@ fn quit_after_a_conversation_names_the_session_and_resume_continues_it() {
     // (`handleSemanticCtrlD`, `app_input_runtime.zig:1745-1754`).
     wait_for_conclusions(&sandbox, 2);
     at_rest(&second);
-    second.type_bytes(&[0x04]);
-    assert_eq!(second.wait_exit().code(), Some(0));
+    assert_eq!(second.leave().code(), Some(0));
     let text = second.settled_text();
     assert!(
         after_the_restore(&text).contains(&line),
@@ -1113,15 +1111,14 @@ fn quitting_a_bash_only_session_names_the_command_that_continues_it_bash_only() 
             // The full transcript's record of a fresh session names the tools
             // it was given.
             session.type_bytes(b"\x0f");
-            session.wait_for("tools: 1 advertised (terminal)");
+            session.wait_for("tools the model can use: 1 (terminal)");
             session.type_bytes(b"\x0f");
         } else {
             // A fork names the session it left the same way.
             open_the_fork_menu(&session);
             session.type_bytes(b"\r");
-            session.wait_for("original session xfx --bash-only --resume ");
-            // The fork's prompt is back in the composer.
-            session.type_bytes(b"\x15");
+            session.wait_for("Resume the original session with:");
+            session.wait_for("xfx --bash-only --resume ");
         }
         session.type_bytes(b"/quit\r");
         assert_eq!(session.wait_exit().code(), Some(0));
@@ -1246,7 +1243,7 @@ fn a_resume_from_another_folder_asks_where_to_open_the_session() {
     let said = format!("this session worked in {}", theirs.display());
     session.wait_for(&said);
     session.type_bytes(b"second question beta\r");
-    session.wait_for("MARKER-SECOND");
+    session.wait_for_answer("MARKER-SECOND");
     assert_eq!(session.quit().code(), Some(0));
     assert_ne!(log(), before);
 
@@ -1372,12 +1369,11 @@ fn a_profile_that_goes_bad_after_the_launch_is_a_panel_row_not_a_refusal() {
     );
     session.type_bytes(b"\x1b");
     on_screen(&session, (40, 120), &[], &["couldn't be read"]);
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    assert_eq!(session.leave().code(), Some(0));
 }
 
 #[test]
-fn a_resume_of_a_session_a_prompt_images_copy_is_gone_from_is_refused_in_upstreams_words() {
+fn a_resume_of_a_session_a_prompt_images_copy_is_gone_from_is_refused_and_says_why() {
     // Upstream's launch reads the conversation, finds a prompt image's blob
     // gone -- `InvalidSessionFormat` (`decodeUser`,
     // `session_adapter.zig:2871-2893@481104fd`) -- and says
@@ -1481,8 +1477,11 @@ fn a_resume_of_a_session_a_prompt_images_copy_is_gone_from_is_refused_in_upstrea
     assert_eq!(launched.wait_exit().code(), Some(1));
     let text = launched.settled_text();
     assert!(
-        text.contains("xfx: saved session is unreadable.\r\n"),
-        "the refusal is not upstream's: {text:?}"
+        text.contains(
+            "session `gone-image` cannot be opened: an image it holds is missing from its \
+             `images` folder"
+        ),
+        "the refusal does not say why: {text:?}"
     );
     assert_no_mode_bytes(&text);
     assert_eq!(
@@ -1501,8 +1500,7 @@ fn under_tmux_the_kitty_keyboard_push_is_omitted() {
     command.env("TMUX", "/tmp/tmux-1000/default,1234,0");
     let mut session = Session::spawn_without_taking_the_terminal(&pty, command);
     session.wait_for(READY);
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    assert_eq!(session.leave().code(), Some(0));
     let text = session.settled_text();
     assert!(
         !text.contains("\u{1b}[>1u"),
@@ -1528,8 +1526,7 @@ fn without_the_variable_a_bare_xfx_is_the_tui() {
     let mut session = Session::spawn_without_taking_the_terminal(&pty, command);
     session.wait_for(READY);
     assert_raw(modes(&pty));
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    assert_eq!(session.leave().code(), Some(0));
     assert!(
         session.settled_text().contains(MODE_SET),
         "a bare xfx on a terminal did not take it"
@@ -1651,11 +1648,14 @@ fn with_no_usable_home_the_session_runs_unsaved_and_writes_nothing() {
         on_screen(
             &session,
             size,
-            &["! history: durable prompt history unavailable"],
+            &[
+                "! session: Sessions are not saved: HOME is not set, so xfx has no folder to keep them in. This chat",
+                "! history: durable prompt history unavailable",
+            ],
             &[],
         );
         session.type_bytes(b"hello\r");
-        session.wait_for("MARKER-UNSAVED");
+        session.wait_for_answer("MARKER-UNSAVED");
         session.type_bytes(b"/rename later\r");
         on_screen(
             &session,
@@ -1726,7 +1726,7 @@ fn with_no_usable_home_a_tool_runs_under_the_session_authority_alone() {
         let mut session = Session::spawn_without_taking_the_terminal(&pty, command);
         session.wait_for(READY);
         session.type_bytes(b"read the notes\r");
-        session.wait_for("MARKER-READ");
+        session.wait_for_answer("MARKER-READ");
         let requests = gateway.requests();
         let answered = requests
             .iter()
@@ -1792,8 +1792,8 @@ fn with_no_usable_home_an_attached_files_copy_never_lands_under_a_relative_tmpdi
 
 #[test]
 fn with_no_usable_home_a_resume_has_nothing_to_continue() {
-    // fx's launch, asked to resume with no store, prints `fx: HomeNotSet`
-    // and exits 1 (`p5-lifecycle-relhome-resume`); nothing is made.
+    // fx's launch, asked to resume with no store, prints `fx: home not set`
+    // and exits 1. xfx says it as `xfx sessions` does (`p5-lifecycle-relhome-resume`); nothing is made.
     let sandbox = Sandbox::new();
     std::fs::create_dir_all(sandbox.workspace.join("relative/home"))
         .expect("the folder a relative HOME names");
@@ -1811,7 +1811,9 @@ fn with_no_usable_home_a_resume_has_nothing_to_continue() {
     let mut session = Session::spawn_without_taking_the_terminal(&pty, command);
     assert_eq!(session.wait_exit().code(), Some(1));
     assert!(
-        session.settled_text().contains("xfx: HomeNotSet"),
+        session
+            .settled_text()
+            .contains("xfx: HOME is not set to an absolute path"),
         "{}",
         session.text()
     );
@@ -1837,8 +1839,7 @@ fn any_value_but_zero_is_the_tui() {
     let mut session = Session::spawn_without_taking_the_terminal(&pty, command);
     session.wait_for(READY);
     assert_raw(modes(&pty));
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    assert_eq!(session.leave().code(), Some(0));
 }
 
 #[test]
@@ -2366,7 +2367,7 @@ fn a_command_the_tui_runs_keeps_a_sigint_ignore_and_only_that() {
         let mut session = Session::spawn_without_taking_the_terminal(&pty, command);
         session.wait_for(READY);
         session.type_bytes(b"probe\r");
-        session.wait_for("MARKER-PROBED");
+        session.wait_for_answer("MARKER-PROBED");
         wait_for_the_turn_to_conclude(&sandbox);
         let said = std::fs::read_to_string(sandbox.workspace.join("int.txt"))
             .expect("the probe command ran and wrote its answer");
@@ -2376,8 +2377,7 @@ fn a_command_the_tui_runs_keeps_a_sigint_ignore_and_only_that() {
             "started with SIGINT {}, the command said {said:?}",
             if kept { "ignored" } else { "at its default" }
         );
-        session.type_bytes(&[0x04]);
-        assert_eq!(session.wait_exit().code(), Some(0));
+        assert_eq!(session.leave().code(), Some(0));
     }
 }
 
@@ -2653,8 +2653,7 @@ fn the_launch_probe_asks_where_the_cursor_is_and_does_not_eat_the_answer() {
     // The reply was consumed, not routed: the session is still alive and still
     // leaves on Ctrl-D, which a decoder desynchronized by six stray bytes
     // would not do.
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    assert_eq!(session.leave().code(), Some(0));
 }
 
 #[test]
@@ -2915,8 +2914,7 @@ fn the_terminal_is_asked_for_its_background_and_a_light_answer_changes_the_palet
     // `text()` with no band row in it to have a colour at all.
     session.wait_for(FRAME_END);
     let light_band = session.text();
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    assert_eq!(session.leave().code(), Some(0));
 
     let pty = Pty::open_silent();
     pty.resize(24, 80);
@@ -2928,8 +2926,7 @@ fn the_terminal_is_asked_for_its_background_and_a_light_answer_changes_the_palet
     session.type_bytes(b"\x1b[2;1R");
     session.wait_for(FRAME_END);
     let dark_band = session.text();
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    assert_eq!(session.leave().code(), Some(0));
     let dark_band_settled = session.settled_text();
 
     assert!(
@@ -3138,8 +3135,7 @@ fn a_theme_notification_repaints_the_band_with_no_keystroke_behind_it() {
         "a notification reached the screen instead of being consumed: {back:?}"
     );
 
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    assert_eq!(session.leave().code(), Some(0));
     assert_eq!(before, modes(&pty), "the terminal was left changed");
 }
 
@@ -3229,8 +3225,7 @@ fn the_launch_asks_for_the_background_then_the_mode_and_the_cursor_report_fences
     session.type_bytes(b"\x1b]11;rgb:0000/0000/0000\x1b\\");
     session.type_bytes(b"\x1b[2;1R");
     session.wait_for(FRAME_END);
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    assert_eq!(session.leave().code(), Some(0));
 
     // The other half of the same conditional: a session whose palette the user
     // decided asks neither question. Read after the child was reaped, because
@@ -3244,8 +3239,7 @@ fn the_launch_asks_for_the_background_then_the_mode_and_the_cursor_report_fences
     session.wait_for(PROBE);
     session.type_bytes(b"\x1b[2;1R");
     session.wait_for(FRAME_END);
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    assert_eq!(session.leave().code(), Some(0));
     let settled = session.settled_text();
     assert!(
         !settled.contains(MODE_PROBE),
@@ -3278,8 +3272,7 @@ fn a_notification_that_answers_the_launch_decides_the_palette_the_first_frame_pa
     session.type_bytes(b"\x1b[?997;2n");
     session.type_bytes(b"\x1b[2;1R");
     let answered = sgr_runs(&session.wait_for(FRAME_END));
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    assert_eq!(session.leave().code(), Some(0));
 
     let pty = Pty::open_silent();
     pty.resize(24, 80);
@@ -3291,8 +3284,7 @@ fn a_notification_that_answers_the_launch_decides_the_palette_the_first_frame_pa
     session.wait_for(MODE_PROBE);
     session.type_bytes(b"\x1b[2;1R");
     let unanswered = sgr_runs(&session.wait_for(FRAME_END));
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    assert_eq!(session.leave().code(), Some(0));
 
     assert!(
         !unanswered.is_empty(),
@@ -3397,6 +3389,109 @@ fn no_color_keeps_the_session_and_its_emphasis_and_writes_no_colour() {
     assert_eq!(sgr_runs(after), Vec::<String>::new(), "{after:?}");
 }
 
+/// A theme that sets the terminal's own text and background, as the TUI tells
+/// a terminal of them, and what gives them back.
+const NIGHT: &str = r##"{"background": "#0b1020", "colors": {"foreground": "#d0d8ff",
+    "dim": "#a1b2c3"}}"##;
+const NIGHT_SET: &str = "\u{1b}]10;#d0d8ff\u{1b}\\\u{1b}]11;#0b1020\u{1b}\\";
+const NIGHT_GONE: &str = "\u{1b}]110\u{1b}\\\u{1b}]111\u{1b}\\";
+
+/// A session whose profile names the theme file `night`.
+fn a_night_session(pty: &Pty) -> (Sandbox, std::path::PathBuf, Session) {
+    a_session_in(pty, NIGHT, NIGHT_SET)
+}
+
+/// One whose file is `theme`, once the terminal was told `set` of it.
+fn a_session_in(pty: &Pty, theme: &str, set: &str) -> (Sandbox, std::path::PathBuf, Session) {
+    // Wide enough for a sentence about a file on one row.
+    pty.resize(24, 200);
+    let sandbox = Sandbox::new();
+    sandbox.write_profile(r#"{"theme": "night"}"#);
+    let settings = sandbox.settings_path();
+    let themes = settings.parent().expect("a profile").join("themes");
+    std::fs::create_dir(&themes).expect("a folder");
+    let file = themes.join("night.json");
+    std::fs::write(&file, theme).expect("a theme");
+    let mut command = tui(&sandbox);
+    command.env_remove("XFX_THEME");
+    let session = Session::spawn_without_taking_the_terminal(pty, command);
+    session.wait_for(set);
+    session.wait_for(FRAME_END);
+    (sandbox, file, session)
+}
+
+#[test]
+fn a_theme_of_the_persons_own_is_drawn_reloaded_and_given_back_at_the_exit() {
+    let pty = Pty::open();
+    let (_sandbox, file, mut session) = a_night_session(&pty);
+    session.wait_for("\u{1b}[38;2;161;178;195m");
+    // An edit is on the screen by the next look, two seconds apart, and one
+    // that does not load changes no colour and is said.
+    let edit = |text: &str| {
+        let beside = file.with_extension("tmp");
+        std::fs::write(&beside, text).expect("an edit");
+        std::fs::rename(beside, &file).expect("a rename");
+    };
+    edit(&NIGHT.replace("#a1b2c3", "#a4b5c6"));
+    session.wait_for("\u{1b}[38;2;164;181;198m");
+    edit("{");
+    session.wait_for("night.json is not valid JSON, so xfx keeps night's colors");
+    // The mark of a list previews, and nothing it wrote reached the settings.
+    session.type_bytes(b"/theme gei");
+    session.wait_for(NIGHT_GONE);
+    session.type_bytes(b"\x15/theme fx\r");
+    session.wait_for("theme: fx");
+    session.type_bytes(b"/quit\r");
+    assert_eq!(session.wait_exit().code(), Some(0));
+    assert!(
+        !after_the_restore(&session.settled_text()).contains("\u{1b}]1"),
+        "a terminal with its user's colours was told to reset them"
+    );
+}
+
+#[test]
+fn a_signal_gives_the_terminals_own_colours_back() {
+    // Both, and of a theme that sets one of them that one alone: the other is
+    // what the user gave their terminal.
+    for (theme, set, gone) in [
+        (NIGHT, NIGHT_SET, NIGHT_GONE),
+        (
+            r##"{"colors": {"foreground": "#d0d8ff"}}"##,
+            "\u{1b}]10;#d0d8ff\u{1b}\\",
+            "\u{1b}]110\u{1b}\\",
+        ),
+        (
+            r##"{"background": "#0b1020"}"##,
+            "\u{1b}]11;#0b1020\u{1b}\\",
+            "\u{1b}]111\u{1b}\\",
+        ),
+    ] {
+        let pty = Pty::open();
+        let (_sandbox, _file, mut session) = a_session_in(&pty, theme, set);
+        session.signal(Signal::TERM);
+        let state = session.wait_state("the child to die", |state| !matches!(state, Wait::Running));
+        assert_eq!(state, Wait::Signalled(Signal::TERM.as_raw()));
+        let _ = session.wait_exit();
+        let text = session.settled_text();
+        assert!(
+            text.ends_with(&format!("{ABNORMAL_RESTORE}{gone}")),
+            "{text:?}"
+        );
+
+        // And so does an exit in the theme, behind its restore.
+        let pty = Pty::open();
+        let (_sandbox, _file, mut session) = a_session_in(&pty, theme, set);
+        session.type_bytes(b"/quit\r");
+        assert_eq!(session.wait_exit().code(), Some(0));
+        let text = session.settled_text();
+        let after = after_the_restore(&text);
+        assert!(
+            after.starts_with(&format!("{RESTORE}{gone}\u{1b}[")),
+            "{after:?}"
+        );
+    }
+}
+
 #[test]
 fn a_dumb_terminal_is_refused_before_it_is_taken_and_told_of_ask() {
     // `ensureInteractive` (`shell_runtime.zig:203-210@v0.0.21`) and the line it
@@ -3472,13 +3567,12 @@ fn a_command_learns_whether_the_terminal_is_light_only_when_the_terminal_said_so
         session.wait_for(FRAME_END);
         session.type_bytes(reported);
         session.type_bytes(b"probe\r");
-        session.wait_for("MARKER-TOLD");
+        session.wait_for_answer("MARKER-TOLD");
         wait_for_the_turn_to_conclude(&sandbox);
         let said = std::fs::read_to_string(sandbox.workspace.join("told.txt"))
             .expect("the command ran and wrote what it was told");
         assert_eq!(said, told, "{answer:?} {set:?} {reported:?}");
-        session.type_bytes(&[0x04]);
-        assert_eq!(session.wait_exit().code(), Some(0));
+        assert_eq!(session.leave().code(), Some(0));
     }
 }
 
@@ -3538,8 +3632,7 @@ fn the_band_is_painted_under_the_welcome_inside_one_synchronized_frame() {
     session.wait_for(READY);
     session.wait_for(FRAME_END);
 
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    assert_eq!(session.leave().code(), Some(0));
 
     // Counted on the settled terminal rather than on a live snapshot: "no frame
     // was left open" is a claim about the whole session, and a snapshot taken
@@ -3654,11 +3747,10 @@ fn the_hint_row_says_what_mode_and_which_model_a_turn_will_use() {
     // And it is still saying it after a turn: the row is the session's, not the
     // frame's.
     session.type_bytes(b"say it\r");
-    session.wait_for("MARKER-HINT");
+    session.wait_for_answer("MARKER-HINT");
     session.wait_for(&format!("ask · opus 4-7{HINT_END}"));
 
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    assert_eq!(session.leave().code(), Some(0));
 
     let text = session.settled_text();
     // The two things this row deliberately does not say, on the settled stream
@@ -3693,8 +3785,7 @@ fn a_session_with_no_credential_is_told_so_before_it_spends_a_prompt() {
             .is_some_and(|screen| screen.above_hint(0) == HINT_WITHOUT_A_CREDENTIAL)
     });
 
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    assert_eq!(session.leave().code(), Some(0));
 }
 
 // ---------------------------------------------------------------------------
@@ -4065,8 +4156,7 @@ fn the_composer_stops_growing_at_half_the_content_area() {
     session.type_bytes(&[0x0d]);
     session.wait_for("state=error");
     session.type_bytes(&[0x03]);
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    assert_eq!(session.leave().code(), Some(0));
 
     // And what was submitted is in the terminal's own document, above the band:
     // upstream's card, the text in bold behind the rail -- so eighteen of the
@@ -4108,7 +4198,7 @@ fn a_pasted_block_with_newlines_a_cancel_byte_and_an_escape_is_exactly_one_promp
     assert_eq!(gateway.request_count(), 0, "a paste submitted itself");
 
     session.type_bytes(&[0x0d]);
-    session.wait_for("MARKER-PASTED");
+    session.wait_for_answer("MARKER-PASTED");
     assert_eq!(
         gateway.request_count(),
         1,
@@ -4132,8 +4222,7 @@ fn a_pasted_block_with_newlines_a_cancel_byte_and_an_escape_is_exactly_one_promp
     // ordinary characters they are, and changed nothing else.
     assert_eq!(sent, "first line\nsecond line\n[Athird line");
 
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    assert_eq!(session.leave().code(), Some(0));
 }
 
 #[test]
@@ -4163,7 +4252,7 @@ fn a_paste_whose_end_marker_shares_a_read_with_enter_is_kept_and_submits_nothing
         &session,
         (40, 120),
         &[
-            "! input: Input that arrived right after the paste was ignored.",
+            "Input that arrived right after the paste was ignored.",
             "\u{2503} priornew",
         ],
         &["Paste was not applied"],
@@ -4177,11 +4266,10 @@ fn a_paste_whose_end_marker_shares_a_read_with_enter_is_kept_and_submits_nothing
     // A key of its own is a key again: the composer holds the paste, and the
     // next Enter sends exactly that (`app_input_runtime.zig:9420-9431`).
     session.type_bytes(b"\r");
-    session.wait_for("MARKER-PRIOR");
+    session.wait_for_answer("MARKER-PRIOR");
     assert_eq!(user_messages(&gateway.only_request().json()), ["priornew"]);
 
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    assert_eq!(session.leave().code(), Some(0));
 }
 
 /// About a mebibyte of clipboard on a terminal that does not strip an end
@@ -4985,7 +5073,7 @@ fn hostile_paste_types_nothing(pause: std::time::Duration, before: &[usize]) {
             (40, 120),
             &[
                 "\u{2503} xz",
-                "! input: Input that arrived right after the paste was ignored.",
+                "Input that arrived right after the paste was ignored.",
             ],
             &["K0000"],
         );
@@ -4995,11 +5083,10 @@ fn hostile_paste_types_nothing(pause: std::time::Duration, before: &[usize]) {
             "the clipboard behind the end marker submitted the composer"
         );
         session.type_bytes(b"\r");
-        session.wait_for("MARKER-UNPACED");
+        session.wait_for_answer("MARKER-UNPACED");
         assert_eq!(user_messages(&gateway.only_request().json()), ["xz"]);
 
-        session.type_bytes(&[0x04]);
-        assert_eq!(session.wait_exit().code(), Some(0));
+        assert_eq!(session.leave().code(), Some(0));
         Ok(())
     });
 }
@@ -5037,13 +5124,12 @@ fn a_mebibyte_of_hostile_clipboard_written_unpaced_answers_no_approval() {
         );
         // Still asking: the test's own `1` is the answer, and the edit runs.
         session.type_bytes(b"1");
-        session.wait_for("the edit is done");
+        session.wait_for_answer("the edit is done");
         assert_eq!(
             std::fs::read_to_string(&notes).expect("read back"),
             "beta\n"
         );
-        session.type_bytes(&[0x04]);
-        assert_eq!(session.wait_exit().code(), Some(0));
+        assert_eq!(session.leave().code(), Some(0));
         Ok(())
     });
 }
@@ -5082,7 +5168,7 @@ fn an_enter_one_read_behind_a_paste_s_end_marker_is_behind_it_too() {
     on_screen(
         &session,
         (40, 120),
-        &["! input: Input that arrived right after the paste was ignored."],
+        &["Input that arrived right after the paste was ignored."],
         &[],
     );
     assert_eq!(
@@ -5092,14 +5178,13 @@ fn an_enter_one_read_behind_a_paste_s_end_marker_is_behind_it_too() {
     );
 
     session.type_bytes(b"\r");
-    session.wait_for("MARKER-TWO-READS");
+    session.wait_for_answer("MARKER-TWO-READS");
     assert_eq!(
         user_messages(&gateway.only_request().json()),
         [format!("prior{body}")]
     );
 
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    assert_eq!(session.leave().code(), Some(0));
 }
 
 #[test]
@@ -5130,7 +5215,7 @@ fn a_very_large_paste_collapses_on_screen_and_expands_on_submit() {
     );
 
     session.type_bytes(&[0x0d]);
-    session.wait_for("MARKER-BIG");
+    session.wait_for_answer("MARKER-BIG");
     let sent = user_messages(&gateway.only_request().json()).join("\n");
     assert!(
         sent.contains(&"y".repeat(900)),
@@ -5142,8 +5227,7 @@ fn a_very_large_paste_collapses_on_screen_and_expands_on_submit() {
     );
     assert_eq!(sent, block, "the block was not sent as it was pasted");
 
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    assert_eq!(session.leave().code(), Some(0));
 }
 
 #[test]
@@ -5200,7 +5284,7 @@ fn a_collapsed_paste_is_one_unit_to_the_keys_and_comes_back_renumbered() {
     });
 
     session.type_bytes(&[0x0d]);
-    session.wait_for("MARKER-ATOMIC");
+    session.wait_for_answer("MARKER-ATOMIC");
     let sent = user_messages(&gateway.requests()[0].json()).join("\n");
     assert_eq!(
         sent,
@@ -5219,7 +5303,7 @@ fn a_collapsed_paste_is_one_unit_to_the_keys_and_comes_back_renumbered() {
         composer(text) == "\u{2503} see [Pasted text #3, 1 line]"
     });
     session.type_bytes(&[0x0d]);
-    session.wait_for("MARKER-RECALLED");
+    session.wait_for_answer("MARKER-RECALLED");
     let recalled = user_messages(&gateway.requests()[1].json()).join("\n");
     assert!(
         recalled.ends_with(&second),
@@ -5231,8 +5315,7 @@ fn a_collapsed_paste_is_one_unit_to_the_keys_and_comes_back_renumbered() {
         recalled
     );
 
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    assert_eq!(session.leave().code(), Some(0));
 }
 
 #[test]
@@ -5268,10 +5351,10 @@ fn what_was_submitted_comes_back_and_so_does_the_draft_it_stood_aside() {
 
     session.type_bytes(b"alpha prompt");
     session.type_bytes(&[0x0d]);
-    session.wait_for("MARKER-RECALL-ONE");
+    session.wait_for_answer("MARKER-RECALL-ONE");
     session.type_bytes(b"bravo prompt");
     session.type_bytes(&[0x0d]);
-    session.wait_for("MARKER-RECALL-TWO");
+    session.wait_for_answer("MARKER-RECALL-TWO");
 
     session.type_bytes(b"half typed");
     session.wait_until(
@@ -5382,7 +5465,7 @@ fn a_submitted_prompt_runs_one_turn_and_the_answer_lands_in_the_document() {
 
     session.type_bytes(b"say the marker");
     session.type_bytes(&[0x0d]);
-    session.wait_for("MARKER-TURN-ONE");
+    session.wait_for_answer("MARKER-TURN-ONE");
 
     // The prompt xfx actually sent carries what was typed -- the screen looking
     // right is not evidence that anything was sent.
@@ -5394,8 +5477,7 @@ fn a_submitted_prompt_runs_one_turn_and_the_answer_lands_in_the_document() {
         "the composer's text never reached the wire: {sent:?}"
     );
 
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    assert_eq!(session.leave().code(), Some(0));
     assert_eq!(sandbox.session_ids().len(), 1, "the turn was not recorded");
 }
 
@@ -5430,7 +5512,7 @@ fn a_prompt_sent_while_an_answer_streams_cuts_it_and_the_turn_goes_on_with_it() 
     session.wait_for("FIRST-TURN-RUNNING");
 
     session.type_bytes(b"second\r");
-    session.wait_for("STEERED-ANSWER");
+    session.wait_for_answer("STEERED-ANSWER");
     on_screen(
         &session,
         (24, 80),
@@ -5698,7 +5780,7 @@ fn the_request_after_an_interrupt_says_the_last_turn_ended_early_as_upstreams_do
     session.wait_for(CANCELLED);
 
     session.type_bytes(b"next\r");
-    session.wait_for("MARKER-NEXT");
+    session.wait_for_answer("MARKER-NEXT");
     session.type_bytes(b"/quit\r");
     assert_eq!(session.wait_exit().code(), Some(0));
 
@@ -5781,7 +5863,7 @@ fn the_request_after_a_cancelled_question_answers_it_aborted_as_upstreams_does()
     session.wait_for("Cancelled");
 
     session.type_bytes(b"next\r");
-    session.wait_for("MARKER-NEXT");
+    session.wait_for_answer("MARKER-NEXT");
     session.type_bytes(b"/quit\r");
     assert_eq!(session.wait_exit().code(), Some(0));
 
@@ -5872,7 +5954,7 @@ fn a_question_nobody_answered_is_asked_again_and_its_answer_goes_on_with_the_tur
         on_screen(&again, size, &panel, &[]);
         assert_eq!(gateway.request_count(), 1, "sent before the answer");
         again.type_bytes(b"2");
-        again.wait_for("MARKER-NEXT");
+        again.wait_for_answer("MARKER-NEXT");
         wait_for_conclusions(&sandbox, 1);
         assert_eq!(again.quit().code(), Some(0));
 
@@ -5976,7 +6058,7 @@ fn twenty_questions_are_one_panel_and_their_answers_reach_the_next_request_in_or
         &["Pick 10?"],
     );
     session.type_bytes(b"12121212121212121212");
-    session.wait_for("MARKER-TWENTY");
+    session.wait_for_answer("MARKER-TWENTY");
     session.type_bytes(b"/quit\r");
     assert_eq!(session.wait_exit().code(), Some(0));
 
@@ -6060,9 +6142,9 @@ fn six_questions_open_the_panel_and_twenty_one_or_none_are_refused_in_upstreams_
         &["Question 1 of 6"],
     );
     session.type_bytes(b"ask too many\r");
-    session.wait_for("MARKER-OVER");
+    session.wait_for_answer("MARKER-OVER");
     session.type_bytes(b"ask none\r");
-    session.wait_for("MARKER-NONE");
+    session.wait_for_answer("MARKER-NONE");
     session.type_bytes(b"/quit\r");
     assert_eq!(session.wait_exit().code(), Some(0));
 
@@ -6114,7 +6196,7 @@ fn a_command_that_outlasts_its_turn_is_on_the_screen_and_ends_with_the_session()
         let mut session = Session::spawn_without_taking_the_terminal(&pty, command);
         session.wait_for(READY);
         session.type_bytes(b"start it\r");
-        session.wait_for("MARKER-DONE");
+        session.wait_for_answer("MARKER-DONE");
         on_screen(
             &session,
             (24, 100),
@@ -6244,7 +6326,7 @@ fn escape_twice_stops_a_running_command_and_its_group_at_once_as_upstreams_does(
     );
 
     session.type_bytes(b"next\r");
-    session.wait_for("MARKER-NEXT");
+    session.wait_for_answer("MARKER-NEXT");
     session.type_bytes(b"/quit\r");
     assert_eq!(session.wait_exit().code(), Some(0));
 
@@ -6321,8 +6403,7 @@ fn an_interrupt_drops_the_steer_that_was_waiting_rather_than_delivering_it() {
         &["\u{250b} change tone"],
     );
     assert!(matches!(session.state(), Wait::Running));
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    assert_eq!(session.leave().code(), Some(0));
     assert_eq!(
         gateway.request_count(),
         1,
@@ -6377,49 +6458,26 @@ fn the_interrupt_that_stopped_one_turn_does_not_end_the_session_on_the_next() {
     );
 
     // And the session is still a session: it leaves the ordinary way.
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    assert_eq!(session.leave().code(), Some(0));
 }
 
-/// One answer, long enough that releasing it takes many frames.
-///
-/// `MIN_CPS` is 400 bytes a second, so this much text is about eight tenths of
-/// a second of stream whatever the backlog rule computes -- a margin the
-/// assertions below are made inside, rather than a race run against.
-///
-/// **Lines rather than one long run of text**, and that is a property of the
-/// instrument rather than decoration. The answer is presented as upstream
-/// presents it: a line reaches the screen once the presenter has seen what
-/// follows it (`Shell::write_answer`; a prose line may yet be a setext
-/// heading's text), so a single line would be shown whole at the answer's
-/// close and never mid-stream. Each marker is therefore a paragraph of its
-/// own -- one word, so it is on one row and its needle is on the wire whole --
-/// and the body between them is ten short lines released one after another.
+/// One answer of more rows than a small screen holds, from `head` to `tail`:
+/// each marker a paragraph of its own -- one word, so it is on one row and its
+/// needle is on the wire whole -- and ten short lines between them.
 fn long_answer(head: &str, tail: &str) -> String {
     let body = format!("{}xx\n", "xx ".repeat(9)).repeat(10);
     format!("{head}\n\n{body}\n{tail}\n\n")
 }
 
 #[test]
-fn a_streamed_answer_is_released_over_frames_rather_than_dumped_in_one() {
-    // The pacer, on a real terminal. A provider does not stream at a human
-    // rate: it sends a burst, then nothing, then a bigger burst. A UI that
-    // appended each burst the instant it arrived shows an answer as a series
-    // of jumps, and this one shows it as a stream.
-    //
-    // The claim is made in the one direction a terminal can prove it: the
-    // **head of a single delta is on the screen while its tail is not**. There
-    // is no arrangement of buffers in which that is true of text appended
-    // whole, and the gap it is asserted inside is three quarters of a second
-    // of pacing rather than a scheduling accident. The delta is several lines
-    // ([`long_answer`]), because a line is what the presenter releases.
-    //
-    // `SseThenHang` keeps the turn running, so the 200 ms drain deadline is not
-    // what is being measured here.
+fn a_line_is_on_the_screen_with_its_formatting_before_it_ends() {
+    // A paragraph is one line, and a line that waited for its end would show
+    // a paragraph at a time. `SseThenHang` keeps the turn running with half a
+    // line sent: no break, no closing mark, no end.
     let gateway = FakeGateway::start(vec![support::fake_gateway::Reply::SseThenHang(vec![
         support::fake_gateway::sse_body(&[support::fake_gateway::text_delta(
             "a",
-            &long_answer("MARKER-HEAD", "MARKER-TAIL"),
+            "MARKER-HEAD and **MARKER-BOLD li",
         )]),
     ])]);
     let sandbox = Sandbox::new();
@@ -6429,23 +6487,23 @@ fn a_streamed_answer_is_released_over_frames_rather_than_dumped_in_one() {
         Session::spawn_without_taking_the_terminal(&pty, tui_with(&sandbox, &gateway));
     session.wait_for(READY);
     session.type_bytes(b"stream\r");
-
-    // Response-only, and the first eleven bytes of the delta.
-    session.wait_for("MARKER-HEAD");
+    session.wait_for("\u{1b}[1mMARKER-BOLD li");
+    let screen = Screen::painted(&session.text(), 24, 80).expect("a painted screen");
     assert!(
-        !session.text().contains("MARKER-TAIL"),
-        "the whole delta was on the terminal the instant its first byte was: \
-         the answer was appended rather than released"
+        screen.holds("  MARKER-HEAD and MARKER-BOLD li"),
+        "{:?}",
+        screen.lines
     );
-
-    // And the rest of it arrives -- pacing is a delay, not a filter.
-    session.wait_for("MARKER-TAIL");
 
     // `/quit` rather than Ctrl-D: Ctrl-D is not an exit while an answer is
     // streaming (upstream's `handleSemanticCtrlD`, `app_input_runtime.zig:1750`),
     // and this turn never stops streaming.
     session.type_bytes(b"/quit\r");
     assert_eq!(session.wait_exit().code(), Some(0));
+    // The band the line was drawn in is gone, and the line is not.
+    let left = Screen::of(24, 80, &session.settled_text());
+    assert!(left.holds("MARKER-HEAD and"), "{:?}", left.lines);
+    assert!(left.holds("MARKER-BOLD li"), "{:?}", left.lines);
 }
 
 /// Every byte of `text` from `from` on, cut where synchronized output is
@@ -6528,8 +6586,8 @@ fn a_streamed_answer_grows_the_document_only_inside_the_update_that_paints_the_b
         text.find("MARKER-END")
             .is_some_and(|end| text.rfind(FRAME_END).is_some_and(|frame| frame > end))
     });
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    at_rest(&session);
+    assert_eq!(session.leave().code(), Some(0));
 
     let text = session.settled_text();
     let first = text.find(FRAME_BEGIN).expect("a first frame");
@@ -6598,10 +6656,9 @@ fn an_escape_sequence_in_an_answer_reaches_the_terminal_disarmed() {
         Session::spawn_without_taking_the_terminal(&pty, tui_with(&sandbox, &gateway));
     session.wait_for(READY);
     session.type_bytes(b"say something dangerous\r");
-    session.wait_for("-AFTER");
+    session.wait_for_answer("-AFTER");
 
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    assert_eq!(session.leave().code(), Some(0));
     let text = session.settled_text();
     // The answer is there, with its escape bytes shown as text.
     assert!(
@@ -6619,16 +6676,18 @@ fn an_escape_sequence_in_an_answer_reaches_the_terminal_disarmed() {
 
 #[test]
 fn leaving_mid_stream_does_not_take_the_rest_of_the_answer_with_it() {
-    // The other half of pacing, and the one that would be silent. Text held
-    // back for a clock is text the band can come down on top of: Phase 1 never
-    // repaints a document row, so an answer still in the queue when the session
-    // exits is an answer the user never gets. Every way out flushes it whole --
-    // this is the way out that has *nothing to drain*, because the runtime had
-    // already handed everything over before the user typed `/quit`.
+    // The one that would be silent. What the session still holds when it
+    // exits -- text waiting for its frame, a table or a panel not whole yet --
+    // is an answer the user never gets unless the way out writes it: this is
+    // the way out that has *nothing to drain*, because the runtime had already
+    // handed everything over before the user typed `/quit`.
     let gateway = FakeGateway::start(vec![support::fake_gateway::Reply::SseThenHang(vec![
         support::fake_gateway::sse_body(&[support::fake_gateway::text_delta(
             "a",
-            &long_answer("MARKER-BEGAN", "MARKER-ENDED"),
+            &format!(
+                "{}```\nMARKER-ENDED",
+                long_answer("MARKER-BEGAN", "MARKER-BLOCK")
+            ),
         )]),
     ])]);
     let sandbox = Sandbox::new();
@@ -6639,7 +6698,11 @@ fn leaving_mid_stream_does_not_take_the_rest_of_the_answer_with_it() {
         Session::spawn_without_taking_the_terminal(&pty, tui_with(&sandbox, &gateway));
     session.wait_for(READY);
     session.type_bytes(b"stream\r");
-    session.wait_for("MARKER-BEGAN");
+    session.wait_for("MARKER-BLOCK");
+    assert!(
+        !session.text().contains("MARKER-ENDED"),
+        "a panel half sent"
+    );
 
     // `/quit` rather than Ctrl-D: Ctrl-D is not an exit while an answer is
     // streaming (upstream's `handleSemanticCtrlD`, `app_input_runtime.zig:1750`),
@@ -6706,16 +6769,15 @@ fn wait_for_the_turn_to_conclude(sandbox: &Sandbox) -> Value {
 }
 
 #[test]
-fn what_the_backpressure_held_back_is_drained_and_painted_on_the_way_out() {
-    // The drain's other half, end to end, and the bound is what makes it
-    // reachable on demand. An answer bigger than `event_loop::PACED_BACKLOG`
-    // stops being taken off the channel part-way through -- that is the whole
-    // point of the bound -- so at the moment the user leaves there are real
-    // `UiEvent`s still queued behind a UI that deliberately stopped listening.
-    // Those are the events the shutdown drain exists to collect, and collecting
-    // them is not enough: they have to be **shown** and **painted**, or an exit
-    // that looked clean drops the end of an answer the provider had already
-    // finished sending.
+fn an_answer_past_the_bound_is_whole_when_the_user_leaves_at_once() {
+    // An answer bigger than `event_loop::PACED_BACKLOG` is taken off the
+    // channel in parts, a frame each, and the user leaves the moment the
+    // provider has finished: what the frames have not reached yet is the
+    // shutdown drain's to show and paint, or an exit that looked clean drops
+    // the end of an answer that was sent. (How much that is, is the machine's
+    // to say since the pacer has no rate -- the drain itself is
+    // `event_loop`'s `an_exit_whose_drain_carried_an_event_writes_that_and_
+    // the_stream_with_it`.)
     //
     // **Few, large deltas on purpose.** The channel is `bridge::UI_EVENTS` deep,
     // so an answer split into thousands of small ones parks the producer -- and
@@ -6726,17 +6788,6 @@ fn what_the_backpressure_held_back_is_drained_and_painted_on_the_way_out() {
     // **Fitting is not finishing**, and the two are not the same premise:
     // `wait_for_the_turn_to_conclude` is where this case stopped arguing that
     // the provider was done and started waiting until it was.
-    //
-    // Deterministic rather than raced on the other side too: the queue drains
-    // at `pacer::MAX_CPS`, 5000 bytes a second, so an answer of this size needs
-    // half a minute to reach the terminal by painting and the keystroke below
-    // lands inside the first tenth of a second of that. The assertion that the
-    // tail is *not* on the terminal yet is that argument made into a check, so
-    // a UI that had somehow kept up would fail here rather than pass while
-    // asking the drain nothing.
-    // In lines, and the head marker a paragraph of its own, because a line is
-    // what the presenter releases: see [`long_answer`]. Each block is still
-    // eight kilobytes.
     let block = format!("{}answer\n", "answer ".repeat(9)).repeat(117);
     let mut deltas: Vec<Value> = vec![support::fake_gateway::text_delta(
         "a",
@@ -6758,8 +6809,8 @@ fn what_the_backpressure_held_back_is_drained_and_painted_on_the_way_out() {
     session.type_bytes(b"stream more than the bound\r");
     session.wait_for("MARKER-BEGAN");
 
-    // Half the premise: the provider finished, so every delta it produced is
-    // either on the channel or already taken, and none of it is still owed by a
+    // The premise: the provider finished, so every delta it produced is either
+    // on the channel or already taken, and none of it is still owed by a
     // socket that a cancellation is about to stop being read.
     let outcome = wait_for_the_turn_to_conclude(&sandbox);
     assert_eq!(
@@ -6767,13 +6818,6 @@ fn what_the_backpressure_held_back_is_drained_and_painted_on_the_way_out() {
         "the turn did not finish, so what follows is about a cancelled turn \
          rather than about the drain: {outcome}"
     );
-    // The other half: what the bound held back is still held back.
-    assert!(
-        !session.text().contains("MARKER-ENDED"),
-        "the UI had already painted the tail, so the drain is not what puts it \
-         on the terminal"
-    );
-
     // `/quit` rather than Ctrl-D: Ctrl-D is not an exit while an answer is
     // streaming (upstream's `handleSemanticCtrlD`, `app_input_runtime.zig:1750`),
     // and this turn never stops streaming.
@@ -6814,8 +6858,7 @@ fn a_double_escape_clears_the_composer_and_warns_before_it_does() {
         Screen::painted(text, 24, 80).is_some_and(|screen| screen.above_hint(2) == "\u{2503}")
     });
 
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    assert_eq!(session.leave().code(), Some(0));
 }
 
 #[test]
@@ -6936,18 +6979,12 @@ fn every_slash_command_is_answered_by_the_session_rather_than_by_the_model() {
 }
 
 #[test]
-fn alias_is_offered_under_extensions_and_answers_every_form_with_upstreams_notice() {
-    // fx c1db919's `/alias` (`commands.zig:489`, `commandHandleAlias`,
-    // `app_commands.zig:2043-2050`): the popup files it under Extensions after
-    // `/allowlist` and before `/balance`, which `al` finds inside its name as
-    // fx's popup does, and bare, with a name, and with a name and a command it
-    // is one neutral notice -- never a prompt, so the scripted marker is a
-    // reply nobody may see. The frame, and the `/allowlist` and `/balance`
-    // rows but for their gaps, are fx v0.0.20's at 40x120
-    // (`scripts/fxcap/scenarios/alias.cap`, `popup-al`); fx took `/alias` out
-    // in that release, and that row and `/goal`'s are xfx's.
+fn the_retired_names_are_in_no_list_and_setup_says_what_to_use() {
+    // fx v0.0.20 took `/alias` out and v0.0.21 answers `/setup` with where to
+    // go (`scripts/fxcap/scenarios/alias.cap`, `provider.cap`). The rows but
+    // `/goal`'s, which is xfx's own, are fx's.
     let gateway = FakeGateway::start(vec![support::fake_gateway::Reply::Sse(
-        support::fake_gateway::content_only(&["MARKER-AN-ALIAS-WAS-ASKED"]),
+        support::fake_gateway::content_only(&["MARKER-A-RETIRED-NAME-WAS-ASKED"]),
     )]);
     let sandbox = Sandbox::new();
     let pty = Pty::open();
@@ -6957,9 +6994,6 @@ fn alias_is_offered_under_extensions_and_answers_every_form_with_upstreams_notic
     session.wait_for(READY);
 
     session.type_bytes(b"/al");
-    // The whole list, and nothing under it: the two names `al` begins, then
-    // the two it is inside of, the last by its alias. Each column starts six
-    // cells past the widest entry of the one before it.
     menu_on_screen(
         &session,
         (40, 120),
@@ -6967,7 +7001,6 @@ fn alias_is_offered_under_extensions_and_answers_every_form_with_upstreams_notic
             "commands",
             "",
             "  /allowlist      manage trusted commands, tools, and URLs           Security",
-            "  /alias          show alias availability                            Extensions",
             "  /goal           start, inspect, pause, resume or clear a goal      Session",
             "  /balance        show gateway credits balance                       Account",
         ],
@@ -6975,28 +7008,37 @@ fn alias_is_offered_under_extensions_and_answers_every_form_with_upstreams_notic
     );
     session.type_bytes(b"\x15");
 
-    let said = "» aliases: Aliases are not yet configurable.";
-    for (line, times) in [
-        (b"/alias\r".as_slice(), 1),
-        (b"/alias build\r", 2),
-        (b"/alias build zig build\r", 3),
+    for (line, said, times) in [
+        (
+            b"/setup\r".as_slice(),
+            "\u{2717} command: /setup was removed; use /provider",
+            1,
+        ),
+        (
+            b"/setup llmux\r",
+            "\u{2717} command: /setup was removed; use /provider",
+            2,
+        ),
+        (
+            b"/alias\r",
+            "\u{2717} command: Unknown command. Try /help.",
+            1,
+        ),
     ] {
         session.type_bytes(line);
-        session.wait_until(&format!("the notice {times} time(s)"), |text| {
+        session.wait_until(&format!("{said:?} {times} time(s)"), |text| {
             Screen::painted(text, 40, 120).is_some_and(|screen| {
                 (1..=40).filter(|row| screen.row_text(*row) == said).count() == times
             })
         });
     }
 
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    assert_eq!(session.leave().code(), Some(0));
     assert_eq!(
         gateway.request_count(),
         0,
-        "an /alias line was sent to the provider as a prompt"
+        "a retired name was sent to the provider as a prompt"
     );
-    assert!(!session.settled_text().contains("MARKER-AN-ALIAS-WAS-ASKED"));
 }
 
 #[test]
@@ -7112,8 +7154,7 @@ fn a_slash_word_opens_a_menu_that_completes_without_taking_the_caret() {
         Screen::painted(text, 24, 80).is_some_and(|screen| screen.find(&version).is_some())
     });
 
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    assert_eq!(session.leave().code(), Some(0));
     assert_eq!(
         gateway.request_count(),
         0,
@@ -7150,7 +7191,7 @@ fn a_reset_hands_the_screen_to_scrollback_and_starts_a_fresh_conversation() {
             Session::spawn_without_taking_the_terminal(&pty, tui_with(&sandbox, &gateway));
         session.wait_for(READY);
         session.type_bytes(b"say the marker\r");
-        session.wait_for("MARKER-BEFORE-THE-RESET");
+        session.wait_for_answer("MARKER-BEFORE-THE-RESET");
         let name = String::from_utf8_lossy(command).trim().to_string();
 
         session.type_bytes(command);
@@ -7195,9 +7236,8 @@ fn a_reset_hands_the_screen_to_scrollback_and_starts_a_fresh_conversation() {
         );
 
         session.type_bytes(b"and now\r");
-        session.wait_for("MARKER-AFTER-THE-RESET");
-        session.type_bytes(&[0x04]);
-        assert_eq!(session.wait_exit().code(), Some(0));
+        session.wait_for_answer("MARKER-AFTER-THE-RESET");
+        assert_eq!(session.leave().code(), Some(0));
         // An absence, so asked of everything the terminal will ever receive
         // ([`Session::settled_text`]) rather than of a snapshot taken while
         // the session was still writing.
@@ -7242,10 +7282,9 @@ fn a_reset_mid_turn_cancels_the_turn_rather_than_waiting_for_it() {
         .rfind("Run /help for commands")
         .expect("the fresh welcome");
     session.type_bytes(b"second\r");
-    session.wait_for("MARKER-AFTER-THE-RESET");
+    session.wait_for_answer("MARKER-AFTER-THE-RESET");
 
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    assert_eq!(session.leave().code(), Some(0));
     // No cancelled notice -- neither the line a stop writes nor the failure
     // the cancelled turn concluded with -- and nothing of the cancelled turn
     // reached the fresh screen: upstream's reset says nothing. Absences, so
@@ -7334,8 +7373,7 @@ fn undo_takes_back_the_newest_change_one_at_a_time_and_a_reset_leaves_the_rest()
         "the reset's fresh conversation took back the old one's change"
     );
 
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    assert_eq!(session.leave().code(), Some(0));
     assert_eq!(
         gateway.request_count(),
         5,
@@ -7393,8 +7431,7 @@ fn an_undo_typed_while_a_turn_runs_takes_back_what_was_newest_then_once_the_turn
     );
     assert!(!file.exists(), "the undo was dropped with the turn");
 
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    assert_eq!(session.leave().code(), Some(0));
 }
 
 /// A turn that writes `a.txt`, runs a three-second command, then changes
@@ -7508,8 +7545,7 @@ fn a_change_the_turn_makes_after_an_undo_is_typed_is_not_the_one_taken_back() {
     );
     assert!(!second.exists());
 
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    assert_eq!(session.leave().code(), Some(0));
 }
 
 #[test]
@@ -7545,8 +7581,7 @@ fn an_undo_typed_before_the_turn_changed_the_same_file_again_takes_nothing_back(
     );
     assert_eq!(std::fs::read_to_string(&first).expect("restored"), "one\n");
 
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    assert_eq!(session.leave().code(), Some(0));
 }
 
 #[test]
@@ -7576,7 +7611,7 @@ fn status_counts_the_turn_the_live_conversation_just_held() {
     session.type_bytes(&[0x1b]);
     on_screen(&session, (40, 120), &["glm-5.2"], &["esc close"]);
     session.type_bytes(b"one turn, please\r");
-    session.wait_for("MARKER-ONE-TURN");
+    session.wait_for_answer("MARKER-ONE-TURN");
     // The turn summary: written when the band hears the turn ended.
     session.wait_for("\u{2191}");
     session.type_bytes(b"/status\r");
@@ -7589,11 +7624,16 @@ fn status_counts_the_turn_the_live_conversation_just_held() {
     session.type_bytes(&[0x1b]);
     on_screen(&session, (40, 120), &["glm-5.2"], &["esc close"]);
     session.type_bytes(b"/stats\r");
-    let text = session.wait_for("stream_chunks=0");
-    assert!(text.contains("footer_updates=0"), "{text:?}");
+    // The answer was one piece, and the footer has been drawn.
+    let text = session.wait_for("stream_chunks=1");
+    let drawn = text
+        .split("footer_updates=")
+        .nth(1)
+        .and_then(|rest| rest.split(',').next())
+        .and_then(|count| count.parse::<u64>().ok());
+    assert!(drawn.is_some_and(|rows| rows > 3), "{text:?}");
 
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    assert_eq!(session.leave().code(), Some(0));
     assert_eq!(gateway.request_count(), 1, "a command reached the provider");
 }
 
@@ -7822,8 +7862,7 @@ fn usage_reads_the_gateways_report_only_while_open_and_draws_its_names_inert() {
         ("GET", "/coding-agent/v1/credits")
     );
 
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    assert_eq!(session.leave().code(), Some(0));
     assert_eq!(gateway.request_count(), 4);
     assert!(!session.settled_text().contains(support::sandbox::TEST_KEY));
 }
@@ -7858,8 +7897,7 @@ fn quitting_with_a_usage_fetch_in_flight_cancels_it_and_exits_promptly() {
     session.type_bytes(&[0x1b]);
     on_screen(&session, (40, 120), &["glm-5.2"], &["fetching usage"]);
     let quitting = std::time::Instant::now();
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    assert_eq!(session.leave().code(), Some(0));
     assert!(
         quitting.elapsed() < std::time::Duration::from_secs(5),
         "the exit waited {:?} for the fetch",
@@ -7938,8 +7976,7 @@ fn credits_while_a_turn_runs_with_the_queue_full_is_answered_after_a_ctrl_c() {
         ("GET", "/coding-agent/v1/credits")
     );
 
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    assert_eq!(session.leave().code(), Some(0));
 }
 
 /// No provider was chosen, so the Gateway's key goes nowhere: not with the
@@ -7964,7 +8001,7 @@ fn an_unreadable_provider_sends_the_key_nowhere_beside_the_turn_it_refuses() {
 
     session.type_bytes(b"hello there\r");
     on_screen(&session, (40, 120), &["provider=rejected"], &[]);
-    clear_what_came_back(&session, (40, 120), "hello there");
+    let_go_of_what_was_not_sent(&session, (40, 120));
     session.type_bytes(b"/credits\r");
     on_screen(&session, (40, 120), &["credits: "], &[]);
 
@@ -7981,8 +8018,7 @@ fn an_unreadable_provider_sends_the_key_nowhere_beside_the_turn_it_refuses() {
         &["MARKER-TITLE", "balance=42.17"],
     );
 
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    assert_eq!(session.leave().code(), Some(0));
     assert!(!session.settled_text().contains(support::sandbox::TEST_KEY));
 }
 
@@ -8019,10 +8055,9 @@ fn a_session_resumed_under_an_unreadable_provider_asks_the_gateway_nothing() {
     let mut first = Session::spawn_without_taking_the_terminal(&pty, tui_with(&sandbox, &gateway));
     first.wait_for(READY);
     first.type_bytes(b"count this\r");
-    first.wait_for("MARKER-DEFERRED");
+    first.wait_for_answer("MARKER-DEFERRED");
     wait_for_the_turn_to_conclude(&sandbox);
-    first.type_bytes(&[0x04]);
-    assert_eq!(first.wait_exit().code(), Some(0));
+    assert_eq!(first.leave().code(), Some(0));
     let ids = sandbox.session_ids();
     assert_eq!(ids.len(), 1, "{ids:?}");
     // Counted once the count has held still for half a second, so a request
@@ -8054,8 +8089,7 @@ fn a_session_resumed_under_an_unreadable_provider_asks_the_gateway_nothing() {
     let asked = sent(&gateway.requests()[before..]);
     assert!(asked.is_empty(), "the Gateway was asked: {asked:?}");
 
-    second.type_bytes(&[0x04]);
-    assert_eq!(second.wait_exit().code(), Some(0));
+    assert_eq!(second.leave().code(), Some(0));
 }
 
 #[test]
@@ -8131,14 +8165,13 @@ fn ask_mode_asks_in_the_band_and_a_yes_lets_the_edit_through() {
     );
 
     session.type_bytes(b"1");
-    session.wait_for("the edit is done");
+    session.wait_for_answer("the edit is done");
 
     assert_eq!(
         std::fs::read_to_string(&notes).expect("read back"),
         "beta\n"
     );
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    assert_eq!(session.leave().code(), Some(0));
 }
 
 #[test]
@@ -8205,8 +8238,8 @@ fn a_goal_in_the_default_mode_asks_about_the_tests_it_runs_and_ends_complete() {
     assert_eq!(runs().as_deref(), Some("ran\nran\n"));
     assert!(sandbox.workspace.join("second.txt").exists());
     assert_eq!(gateway.requests().len(), 3);
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    at_rest(&session);
+    assert_eq!(session.leave().code(), Some(0));
 }
 
 /// Writes `profile` as the sandbox's settings, in an owner-only profile
@@ -8299,8 +8332,8 @@ fn a_rule_that_asks_before_a_read_puts_the_read_band_up_in_auto_and_a_no_is_deni
         "{reason}"
     );
     assert!(!requests[1].body.contains("hunter2"), "the file was read");
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    at_rest(&session);
+    assert_eq!(session.leave().code(), Some(0));
 }
 
 /// The tool names a captured request offered the model.
@@ -8334,7 +8367,7 @@ fn a_tool_a_global_deny_covers_is_left_out_of_the_request_until_allowlist_lets_i
     let mut session = Session::spawn_without_taking_the_terminal(&pty, command);
     session.wait_for(READY);
     session.type_bytes(b"hello\r");
-    session.wait_for("MARKER-FIRST");
+    session.wait_for_answer("MARKER-FIRST");
     let first = offered_tools(&gateway.requests()[0].body);
     for hidden in ["write_file", "edit_file", "create_folder"] {
         assert!(!first.contains(&hidden.to_string()), "{first:?}");
@@ -8346,17 +8379,16 @@ fn a_tool_a_global_deny_covers_is_left_out_of_the_request_until_allowlist_lets_i
     on_screen(
         &session,
         (40, 120),
-        &["added tool edit: \"*\" (scope=local)"],
+        &["added tool edit: \"*\" (scope=workspace)"],
         &[],
     );
     session.type_bytes(b"again\r");
-    session.wait_for("MARKER-SECOND");
+    session.wait_for_answer("MARKER-SECOND");
     let second = offered_tools(&gateway.requests()[1].body);
     for back in ["write_file", "edit_file", "create_folder"] {
         assert!(second.contains(&back.to_string()), "{second:?}");
     }
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    assert_eq!(session.leave().code(), Some(0));
 }
 
 /// Every frame of every session log in the sandbox, oldest first.
@@ -8401,14 +8433,13 @@ fn an_always_answered_in_the_band_is_written_where_a_resume_will_read_it() {
     session.wait_for(ALWAYS_WORDING);
 
     session.type_bytes(b"2");
-    session.wait_for("the edit is done");
+    session.wait_for_answer("the edit is done");
     assert_eq!(
         std::fs::read_to_string(&notes).expect("read back"),
         "beta\n"
     );
 
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    assert_eq!(session.leave().code(), Some(0));
 
     let granted: Vec<Value> = recorded_frames(&sandbox)
         .into_iter()
@@ -8444,7 +8475,7 @@ fn a_refusal_in_the_band_leaves_the_file_alone() {
     session.type_bytes(b"edit the notes\r");
     session.wait_for(PERMISSION_TITLE);
     session.type_bytes(b"3");
-    session.wait_for("the edit is done");
+    session.wait_for_answer("the edit is done");
 
     assert_eq!(
         std::fs::read_to_string(&notes).expect("read back"),
@@ -8458,8 +8489,7 @@ fn a_refusal_in_the_band_leaves_the_file_alone() {
         text.contains("1 denied"),
         "the turn was told no and the header did not count it: {text:?}"
     );
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    assert_eq!(session.leave().code(), Some(0));
 }
 
 #[test]
@@ -8488,7 +8518,7 @@ fn an_answer_lands_even_with_a_prompt_already_queued() {
     session.wait_for(PERMISSION_TITLE);
 
     session.type_bytes(b"1");
-    session.wait_for("the edit is done");
+    session.wait_for_answer("the edit is done");
     assert_eq!(
         std::fs::read_to_string(&notes).expect("read back"),
         "beta\n"
@@ -8569,9 +8599,8 @@ fn the_thinking_clock_is_frozen_while_the_panel_is_up() {
     }
 
     session.type_bytes(b"3");
-    session.wait_for("the edit is done");
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    session.wait_for_answer("the edit is done");
+    assert_eq!(session.leave().code(), Some(0));
 }
 
 #[test]
@@ -8597,7 +8626,7 @@ fn ctrl_c_at_a_question_denies_only_the_call_and_the_turn_goes_on() {
 
     // The turn went on to its own conclusion: the tool result went back and
     // the model's last reply was asked for and shown.
-    session.wait_for("the edit is done");
+    session.wait_for_answer("the edit is done");
     assert_eq!(
         std::fs::read_to_string(&notes).expect("read back"),
         "alpha\n",
@@ -8615,8 +8644,7 @@ fn ctrl_c_at_a_question_denies_only_the_call_and_the_turn_goes_on() {
         "Ctrl-C at a question stopped the turn: {:?}",
         session.text()
     );
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    assert_eq!(session.leave().code(), Some(0));
 }
 
 #[test]
@@ -8701,7 +8729,7 @@ fn escape_at_a_question_denies_the_call_stops_the_turn_and_drops_the_queue() {
         session.type_bytes(b"\r");
         std::thread::sleep(std::time::Duration::from_millis(200));
     }
-    session.wait_for("AFTER-THE-INTERRUPT");
+    session.wait_for_answer("AFTER-THE-INTERRUPT");
 
     // (a) The call was denied: the edit never happened.
     assert_eq!(
@@ -8742,8 +8770,7 @@ fn escape_at_a_question_denies_the_call_stops_the_turn_and_drops_the_queue() {
     );
     // And it never reached its own conclusion. Settled rather than snapshotted,
     // because this is a claim about something that must *never* appear.
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    assert_eq!(session.leave().code(), Some(0));
     let text = session.settled_text();
     assert!(
         !text.contains("the edit is done"),
@@ -9068,7 +9095,7 @@ fn a_change_too_big_for_the_band_is_reviewed_on_a_screen_of_its_own_and_the_band
 
     session.type_bytes(b"1");
     session.wait_for(LEAVES_ALTERNATE);
-    session.wait_for("the edit is done");
+    session.wait_for_answer("the edit is done");
     assert_eq!(
         std::fs::read_to_string(&path).expect("read back"),
         format!("{}\n", large_edit_sides().1),
@@ -9084,8 +9111,7 @@ fn a_change_too_big_for_the_band_is_reviewed_on_a_screen_of_its_own_and_the_band
             })
         },
     );
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    assert_eq!(session.leave().code(), Some(0));
 
     let settled = session.settled_text();
     assert_eq!(
@@ -9109,9 +9135,8 @@ fn a_change_too_big_for_the_band_is_reviewed_on_a_screen_of_its_own_and_the_band
     drop(gateway);
 }
 
-/// The full transcript's footer (`src/tui/full_transcript.rs`, upstream's
-/// `paint_plan.zig:1003`).
-const FULL_FOOTER: &str = "full detail \u{b7} ctrl+o close";
+/// The full transcript's keys (`src/tui/full_transcript.rs`).
+const FULL_FOOTER: &str = "esc close \u{b7} pgup/pgdn scroll";
 
 #[test]
 fn a_request_that_fails_goes_again_until_it_is_answered_and_the_screen_says_so() {
@@ -9177,35 +9202,52 @@ fn a_request_that_fails_goes_again_until_it_is_answered_and_the_screen_says_so()
     assert!(!asked[2].json().to_string().contains("and this"));
     assert!(asked[3].json().to_string().contains("and this"));
 
-    // What the provider said is on the full transcript.
+    // Each request is on the full transcript: the ones that failed, and under
+    // its text the one that got through, on which try. The half that was taken
+    // back is not there either.
     session.type_bytes(&[0x0f]);
-    let text = session.wait_until("the failure on the full transcript", |text| {
+    let text = session.wait_until("the calls on the full transcript", |text| {
         last_hidden_frame(text)
-            .is_some_and(|frame| frame.contains(FULL_FOOTER) && frame.contains("HALL-FULL"))
+            .is_some_and(|frame| frame.contains(FULL_FOOTER) && frame.contains("MARKER-JOINED"))
     });
-    let frame = without_colour(last_hidden_frame(&text).expect("a complete frame"));
-    assert!(
-        frame.contains("! recovery: Gateway error \u{b7} retrying in 1s (try 2)"),
-        "{frame:?}"
-    );
-    // The answer's two halves are apart there too, as on the screen.
     let shown = Screen::of(SIZE.0, SIZE.1, &text);
-    let half = shown.find("MARKER-HALF").expect("the half");
-    let rows = |from: usize, count: usize| -> Vec<String> {
-        (from..from + count)
-            .map(|row| shown.row_text(row))
-            .collect()
+    let rows: Vec<String> = (1..=SIZE.0).map(|row| shown.row_text(row)).collect();
+    // What stands after the time, which is the first of a line's parts.
+    let said = |row: &str| -> String {
+        let row = row.trim_start();
+        row.split_once(" \u{b7} ")
+            .map_or(row, |(_, said)| said)
+            .to_string()
     };
+    let at = |text: &str| {
+        rows.iter()
+            .position(|row| row.trim() == text)
+            .unwrap_or_else(|| panic!("no {text:?} in {rows:#?}"))
+    };
+    let whole = at("MARKER-WHOLE");
     assert_eq!(
-        rows(half, 5),
-        [
-            "  MARKER-HALF",
-            "",
-            "  \u{21bb} Restarted the answer",
-            "",
-            "  MARKER-WHOLE"
-        ]
+        said(&rows[whole - 3]),
+        "Connection lost \u{b7} retrying (try 2)",
+        "{rows:#?}"
     );
+    assert!(
+        rows[whole + 1].ends_with(" \u{b7} recovered on try 2"),
+        "{rows:#?}"
+    );
+    let joined = at("MARKER-JOINED");
+    assert!(
+        rows[joined + 1].ends_with(" \u{b7} recovered on try 2"),
+        "{rows:#?}"
+    );
+    assert!(
+        rows[whole..joined]
+            .iter()
+            .any(|row| said(row) == "Gateway error \u{b7} retrying (try 2)"),
+        "{rows:#?}"
+    );
+    for gone in ["MARKER-HALF", "Restarted the answer"] {
+        assert!(!rows.iter().any(|row| row.contains(gone)), "{rows:#?}");
+    }
     // Closed before the next keys, so they reach the composer as keys rather
     // than an Escape that prefixes them.
     session.type_bytes(&[0x0f]);
@@ -9336,14 +9378,11 @@ fn ctrl_o_shows_what_a_tool_read_on_the_other_plane_and_gives_the_band_back_with
         Reply::Sse(content_only(&["the read is done"])),
     ]);
     pty.resize(24, 80);
-    // The header reads the local zone (v0.0.16's c9bc4876): UTC, whatever
-    // this machine's is.
-    let mut command = tui_with(&sandbox, &gateway);
-    command.env("TZ", "UTC");
-    let mut session = Session::spawn_without_taking_the_terminal(&pty, command);
+    let mut session =
+        Session::spawn_without_taking_the_terminal(&pty, tui_with(&sandbox, &gateway));
     session.wait_for(READY);
     session.type_bytes(b"read the notes\r");
-    session.wait_for("the read is done");
+    session.wait_for_answer("the read is done");
     assert!(
         !session.text().contains(ONLY_IN_FULL),
         "the inline transcript showed what a tool returned"
@@ -9362,10 +9401,6 @@ fn ctrl_o_shows_what_a_tool_read_on_the_other_plane_and_gives_the_band_back_with
     assert!(
         frame.contains("Read notes.txt"),
         "the call's row: {frame:?}"
-    );
-    assert!(
-        frame.contains(" UTC \u{b7} Tool"),
-        "the call's header: {frame:?}"
     );
 
     // Escape closes it, and the band comes back with the draft in it.
@@ -9403,12 +9438,10 @@ fn zone_file(name: &[u8], offset_s: i32) -> Vec<u8> {
 }
 
 #[test]
-fn ctrl_o_reads_its_headers_in_the_local_zone_and_never_prints_a_zone_files_escapes() {
-    // v0.0.16 (c9bc4876): an entry's header is read in the zone `TZ` names,
-    // and its abbreviation is shown only when it is a plain token
-    // (`local_time.zig:102-124@481104fd`). `TZ` may name any file; this
-    // one's abbreviation is an OSC that would retitle the terminal. The
-    // header shows the offset instead, and the name's bytes nowhere.
+fn ctrl_o_reads_its_times_in_the_local_zone_and_never_prints_a_zone_files_escapes() {
+    // A time is read in the zone `TZ` names (`local_time.zig@v0.0.21`), and
+    // `TZ` may name any file: this one's abbreviation is an OSC that would
+    // retitle the terminal, and its bytes are nowhere on the page.
     use support::fake_gateway::{content_only, finish, sse_body, tool_call, Reply};
     let sandbox = Sandbox::new();
     let pty = Pty::open();
@@ -9433,17 +9466,31 @@ fn ctrl_o_reads_its_headers_in_the_local_zone_and_never_prints_a_zone_files_esca
     let mut session = Session::spawn_without_taking_the_terminal(&pty, command);
     session.wait_for(READY);
     session.type_bytes(b"read the notes\r");
-    session.wait_for("the read is done");
+    session.wait_for_answer("the read is done");
     session.type_bytes(&[0x0f]);
     let text = session.wait_until("one complete frame of the full transcript", |text| {
         last_hidden_frame(text)
             .is_some_and(|frame| frame.contains(FULL_FOOTER) && frame.contains("Read notes.txt"))
     });
-    let frame = last_hidden_frame(&text).expect("the wait returns on a complete frame");
-    assert!(
-        frame.contains(" +0530 \u{b7} Tool"),
-        "the call's header: {frame:?}"
-    );
+    // Half past or half to: the minutes under the call are not UTC's.
+    let shown = Screen::of(24, 80, &text);
+    let row = shown.find("Read notes.txt").expect("the call") + 1;
+    let time = shown.row_text(row);
+    let minutes = |clock: &str| -> i64 {
+        let parts: Vec<i64> = clock
+            .trim()
+            .split(':')
+            .map(|part| part.parse().expect("a number"))
+            .collect();
+        parts[0] * 60 + parts[1]
+    };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("a clock")
+        .as_secs();
+    let local = i64::try_from(now / 60).expect("minutes") + 5 * 60 + 30;
+    let ago = (local - minutes(&time)).rem_euclid(24 * 60);
+    assert!(ago < 5, "{ago} minutes from {time:?} at +05:30");
     assert!(
         !text.contains("XQZ"),
         "the zone's name reached the terminal: {text:?}"
@@ -9559,13 +9606,10 @@ fn a_stop_and_resume_at_a_question_puts_the_review_back_on_a_plane_of_its_own() 
 
     session.stop_with(Signal::TSTP, "the child to really stop");
     // The handler gave the plane back on its way down: that is what makes the
-    // retake below necessary rather than decorative.
-    assert_eq!(
-        session.text().matches(LEAVES_ALTERNATE).count(),
-        1,
-        "the stop handler did not give the plane back: {:?}",
-        session.text()
-    );
+    // retake below necessary rather than decorative. Its bytes are read by a
+    // thread that may still be behind the stop.
+    let down = session.wait_for_count(LEAVES_ALTERNATE, 1);
+    assert_eq!(down.matches(LEAVES_ALTERNATE).count(), 1, "{down:?}");
 
     session.signal(Signal::CONT);
     // Response-only, and the claim: a second enter, which only the resume can
@@ -9583,15 +9627,14 @@ fn a_stop_and_resume_at_a_question_puts_the_review_back_on_a_plane_of_its_own() 
     // And it is still answerable: the review came back as a review, not as a
     // screen nobody can act on.
     session.type_bytes(b"1");
-    session.wait_for("the edit is done");
+    session.wait_for_answer("the edit is done");
     assert_eq!(
         std::fs::read_to_string(&path).expect("read back"),
         format!("{}\n", large_edit_sides().1),
         "the question that survived a stop did not let the edit through"
     );
 
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    assert_eq!(session.leave().code(), Some(0));
     let settled = session.settled_text();
     assert_eq!(
         settled.matches(ENTERS_ALTERNATE).count(),
@@ -9649,15 +9692,14 @@ fn a_stop_no_handler_answered_leaves_the_review_on_the_plane_it_is_already_on() 
     // And the question is still there and still answerable, on the plane it
     // never left.
     session.type_bytes(b"1");
-    session.wait_for("the edit is done");
+    session.wait_for_answer("the edit is done");
     assert_eq!(
         std::fs::read_to_string(&path).expect("read back"),
         format!("{}\n", large_edit_sides().1),
         "the question that survived an uncatchable stop did not let the edit through"
     );
 
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    assert_eq!(session.leave().code(), Some(0));
     let settled = session.settled_text();
     assert_eq!(
         settled.matches(ENTERS_ALTERNATE).count(),
@@ -9690,14 +9732,13 @@ fn a_small_change_is_still_asked_in_the_band_and_takes_no_plane() {
     session.type_bytes(b"edit the notes\r");
     session.wait_for(PERMISSION_TITLE);
     session.type_bytes(b"1");
-    session.wait_for("the edit is done");
+    session.wait_for_answer("the edit is done");
     assert_eq!(
         std::fs::read_to_string(&notes).expect("read back"),
         "beta\n"
     );
 
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    assert_eq!(session.leave().code(), Some(0));
     let settled = session.settled_text();
     assert!(
         !settled.contains(ENTERS_ALTERNATE),
@@ -9720,8 +9761,7 @@ fn an_ordinary_exit_leaves_no_independent_diagnostic_behind() {
     let pty = Pty::open();
     let mut session = Session::spawn_without_taking_the_terminal(&pty, tui(&sandbox));
     session.wait_for(READY);
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    assert_eq!(session.leave().code(), Some(0));
 
     assert!(
         !sandbox
@@ -9816,8 +9856,7 @@ mod faults {
         // And what follows is a live session rather than a survivor: it still
         // announces, still leaves on Ctrl-D, and still gives the terminal back.
         session.wait_for(READY);
-        session.type_bytes(&[0x04]);
-        assert_eq!(session.wait_exit().code(), Some(0));
+        assert_eq!(session.leave().code(), Some(0));
 
         let text = session.settled_text();
         // The two restores are distinguishable, which is what makes this
@@ -10378,7 +10417,7 @@ mod faults {
         // The question is still the one being asked, and still answerable.
         session.type_bytes(b"1");
         session.wait_for(LEAVES_ALTERNATE);
-        session.wait_for("the edit is done");
+        session.wait_for_answer("the edit is done");
         assert_eq!(
             std::fs::read_to_string(&path).expect("read back"),
             format!("{}\n", large_edit_sides().1),
@@ -10917,6 +10956,7 @@ mod faults {
         session.wait_for(READY);
         session.type_line(PROMPT);
         on_screen(&session, (40, 120), &[ANSWER], &[]);
+        at_rest(&session);
         session.type_bytes(b"/trace\r");
         assert_eq!(session.wait_exit().code(), Some(101));
 
@@ -11141,11 +11181,9 @@ fn settle_after_a_winch(session: &Session) {
 /// satisfies `ready`, and hands that screen back.
 ///
 /// **The whole capture is fed at the new size on purpose.** Every byte the band
-/// writes is an absolute `CUP`, and the frame after a resize opens with the
-/// Phase-1 erase from the band's top row -- so the rows this reads are the ones
-/// the resize really painted, whatever width the bytes before it were painted
-/// at. What it does not model is the terminal's *own* reflow of the document
-/// above the divider, which is exactly the thing xfx does not repaint either.
+/// writes is an absolute `CUP`, and the update after a resize erases every row
+/// of the screen first -- so the rows this reads are the ones the resize really
+/// painted, whatever width the bytes before it were painted at.
 fn band_on(
     session: &Session,
     rows: usize,
@@ -11160,7 +11198,7 @@ fn band_on(
 }
 
 #[test]
-fn a_resize_moves_the_band_to_the_foot_of_the_new_screen() {
+fn a_resize_leaves_the_band_under_a_document_that_does_not_fill_the_screen() {
     let sandbox = Sandbox::new();
     let pty = Pty::open();
     pty.resize(24, 80);
@@ -11185,38 +11223,33 @@ fn a_resize_moves_the_band_to_the_foot_of_the_new_screen() {
         &session,
         30,
         100,
-        "the band at the foot of the taller screen",
-        |screen| screen.row_text(28) == "\u{2503}",
+        "the band under the welcome on the taller screen",
+        |screen| screen.row_text(3) == "\u{2503}",
     );
-    assert_eq!(
-        after.row_text(29),
-        "",
-        "the rule under the composer is not blank"
-    );
+    // As fx's screen is, which writes its document again and its footer under
+    // it (`fx-h1-resize-40x120-large`).
+    assert!(after.row_text(1).contains("Run /help for commands"));
+    assert_eq!(after.row_text(2), "");
+    assert_eq!(after.row_text(4), "");
     assert!(
-        after.row_text(30).contains(HINT_WITHOUT_A_CREDENTIAL),
-        "the hint row is not on the last row of the new screen: {:?}",
-        after.row_text(30)
+        after.row_text(5).contains(HINT_WITHOUT_A_CREDENTIAL),
+        "the hint row is not under the composer: {:?}",
+        after.row_text(5)
     );
-    // **No stale rows.** The rows the band owned on the old screen are the
-    // document's now, and nothing in this phase ever repaints a document row --
-    // so a band that simply drew itself lower would leave a second divider and
-    // a second hint row on the screen for the rest of the session, and after
-    // the exit.
-    for row in 22..=24 {
+    // **No stale rows**, wherever the band was.
+    for row in 6..=30 {
         assert_eq!(
             after.row_text(row),
             "",
-            "row {row} still holds the band the resize left behind"
+            "row {row} still holds what the resize left behind"
         );
     }
 
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    assert_eq!(session.leave().code(), Some(0));
 }
 
 #[test]
-fn every_size_puts_the_composer_over_the_rule_and_the_hint_on_its_last_row() {
+fn every_size_puts_the_composer_over_the_rule_and_the_hint_under_it() {
     // Several widths in a row, including back to the one it started at: a band
     // solved once and then merely moved would pass the first of these and fail
     // the second, and a shell that remembered only its geometry would report
@@ -11236,21 +11269,19 @@ fn every_size_puts_the_composer_over_the_rule_and_the_hint_on_its_last_row() {
             usize::from(cols),
             &format!("the band on a {rows}x{cols} screen"),
             |screen| {
-                screen.row_text(usize::from(rows) - 2) == "\u{2503}"
-                    && screen
-                        .row_text(usize::from(rows))
-                        .contains(HINT_WITHOUT_A_CREDENTIAL)
+                screen.row_text(3) == "\u{2503}"
+                    && screen.row_text(5).contains(HINT_WITHOUT_A_CREDENTIAL)
+                    && (6..=usize::from(rows)).all(|row| screen.row_text(row).is_empty())
             },
         );
         assert_eq!(
-            screen.row_text(usize::from(rows) - 1),
+            screen.row_text(4),
             "",
             "the rule between the composer and the hint row is not blank on {rows}x{cols}"
         );
     }
 
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    assert_eq!(session.leave().code(), Some(0));
 }
 
 #[test]
@@ -11289,17 +11320,16 @@ fn a_wider_screen_unwraps_the_draft_and_gives_the_document_its_row_back() {
         24,
         100,
         "the draft back on one composer row",
-        |screen| screen.row_text(22) == format!("\u{2503} {draft}"),
+        |screen| screen.row_text(3) == format!("\u{2503} {draft}"),
     );
     assert_eq!(
-        wide.row_text(23),
+        wide.row_text(4),
         "",
         "the rule under the re-wrapped draft is not blank"
     );
-    assert_eq!(
-        wide.row_text(21),
-        "",
-        "the row the composer gave back still holds the band it left behind"
+    assert!(
+        (6..=24).all(|row| wide.row_text(row).is_empty()),
+        "a row the composer gave back still holds the band it left behind"
     );
 
     session.type_bytes(&[0x15, 0x04]);
@@ -11307,14 +11337,12 @@ fn a_wider_screen_unwraps_the_draft_and_gives_the_document_its_row_back() {
 }
 
 #[test]
-fn a_resize_mid_answer_keeps_what_the_document_already_holds() {
-    // The half a resize may **not** touch. Everything above the divider was
-    // written into the terminal's own document once and is in its native
-    // scrollback now; a session that repainted it would be overwriting rows the
-    // terminal re-wrapped by rules xfx does not model, and one that dropped it
-    // would lose the answer the user was reading.
+fn a_resize_writes_the_answer_again_at_the_new_width_and_once() {
+    // What is on the screen was laid out for the old one. It is written again,
+    // whole, and the rows it had are not there beside it.
     let gateway = FakeGateway::start(vec![support::fake_gateway::Reply::Sse(
-        support::fake_gateway::content_only(&["MARKER-BEFORE-THE-RESIZE"]),
+        support::fake_gateway::content_only(&["MARKER-FIRST some words that fill \
+         the row up to where a screen of eighty columns ends and go on MARKER-LAST"]),
     )]);
     let sandbox = Sandbox::new();
     let pty = Pty::open();
@@ -11323,28 +11351,23 @@ fn a_resize_mid_answer_keeps_what_the_document_already_holds() {
         Session::spawn_without_taking_the_terminal(&pty, tui_with(&sandbox, &gateway));
     session.wait_for(READY);
     session.type_bytes(b"say something\r");
-    session.wait_for("MARKER-BEFORE-THE-RESIZE");
+    let narrow = band_on(&session, 24, 80, "the answer on two rows", |screen| {
+        screen.find("MARKER-FIRST").is_some() && screen.find("MARKER-LAST").is_some()
+    });
+    assert_ne!(narrow.find("MARKER-FIRST"), narrow.find("MARKER-LAST"));
+    wait_until_quiet(&session);
 
-    resize(&pty, &session, 30, 100);
-    let after = band_on(
-        &session,
-        30,
-        100,
-        "the band at the foot of the taller screen",
-        |screen| screen.row_text(28) == "\u{2503}",
-    );
-    assert!(
-        (1..=27).any(|row| after.row_text(row).contains("MARKER-BEFORE-THE-RESIZE")),
-        "the answer the user was reading is gone from the document"
-    );
-    assert_eq!(
-        session.text().matches("MARKER-BEFORE-THE-RESIZE").count(),
-        1,
-        "the resize wrote the answer into the document a second time"
-    );
+    resize(&pty, &session, 30, 130);
+    let wide = band_on(&session, 30, 130, "the answer on one row", |screen| {
+        screen.find("MARKER-FIRST").is_some()
+            && screen.find("MARKER-FIRST") == screen.find("MARKER-LAST")
+    });
+    for marker in ["say something", "MARKER-FIRST", "MARKER-LAST"] {
+        let rows = (1..=30).filter(|row| wide.row_text(*row).contains(marker));
+        assert_eq!(rows.count(), 1, "{marker} is not on the screen once");
+    }
 
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    assert_eq!(session.leave().code(), Some(0));
 }
 
 #[test]
@@ -11374,7 +11397,7 @@ fn a_resize_while_a_question_is_up_keeps_the_question_and_the_decision_still_lan
         30,
         100,
         "the question on the taller screen",
-        |screen| screen.row_text(29) == rule(100),
+        |screen| (1..=30).any(|row| screen.row_text(row) == rule(100)),
     );
     assert!(
         (1..=27).any(|row| after.row_text(row).contains(PERMISSION_TITLE)),
@@ -11387,15 +11410,14 @@ fn a_resize_while_a_question_is_up_keeps_the_question_and_the_decision_still_lan
     );
 
     session.type_bytes(b"1");
-    session.wait_for("the edit is done");
+    session.wait_for_answer("the edit is done");
     assert_eq!(
         std::fs::read_to_string(&notes).expect("read back"),
         "beta\n",
         "the decision no longer reaches the runtime after a resize"
     );
 
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    assert_eq!(session.leave().code(), Some(0));
 }
 
 #[test]
@@ -11423,8 +11445,10 @@ fn a_burst_of_winches_costs_one_frame() {
         &session,
         30,
         100,
-        "the band at the foot of the taller screen",
-        |screen| screen.row_text(28) == "\u{2503}",
+        "the band on the taller screen",
+        |screen| {
+            screen.row_text(3) == "\u{2503}" && (6..=30).all(|row| screen.row_text(row).is_empty())
+        },
     );
     // And it stays at one: the burst is resolved once, and the resolves the
     // rest of it would have asked for find a screen that is already the size it
@@ -11439,8 +11463,7 @@ fn a_burst_of_winches_costs_one_frame() {
         "eight winches for one gesture cost {frames} whole-band repaints"
     );
 
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    assert_eq!(session.leave().code(), Some(0));
 }
 
 #[test]
@@ -11604,7 +11627,7 @@ fn a_screen_too_small_for_the_band_keeps_the_question_and_asks_it_again_after_it
         30,
         100,
         "the question asked again on a screen that can hold it",
-        |screen| screen.row_text(29) == rule(100),
+        |screen| (1..=30).any(|row| screen.row_text(row) == rule(100)),
     );
     assert!(
         (1..=27).any(|row| after.row_text(row).contains(PERMISSION_TITLE)),
@@ -11612,15 +11635,14 @@ fn a_screen_too_small_for_the_band_keeps_the_question_and_asks_it_again_after_it
     );
 
     session.type_bytes(b"1");
-    session.wait_for("the edit is done");
+    session.wait_for_answer("the edit is done");
     assert_eq!(
         std::fs::read_to_string(&notes).expect("read back"),
         "beta\n",
         "the decision no longer reaches the runtime"
     );
 
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    assert_eq!(session.leave().code(), Some(0));
 }
 
 #[test]
@@ -11734,7 +11756,7 @@ fn switching_provider_sends_the_next_prompt_only_to_the_new_fixture() {
         "gateway"
     );
 
-    session.type_bytes(b"/setup llmux\r");
+    session.type_bytes(b"/provider llmux\r");
     // The line the switch is *finished* on (`» provider: Switched to llmux
     // with …`): it is sent after the file was written and the configuration
     // re-read from it, so waiting for it is waiting for the reload rather than
@@ -11757,10 +11779,9 @@ fn switching_provider_sends_the_next_prompt_only_to_the_new_fixture() {
     );
 
     session.type_bytes(b"say the marker\r");
-    session.wait_for("MARKER-THE-DAEMON-ANSWERED");
+    session.wait_for_answer("MARKER-THE-DAEMON-ANSWERED");
 
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    assert_eq!(session.leave().code(), Some(0));
 
     // The whole of scenario 18: exactly one data-plane request, and it reached
     // the daemon that was switched to.
@@ -11829,17 +11850,16 @@ fn a_provider_switch_keeps_the_conversation_and_the_next_request_carries_it_in_t
     );
     session.wait_for(READY);
     session.type_bytes(b"read the notes\r");
-    session.wait_for("MARKER-GATEWAY-READ-IT");
+    session.wait_for_answer("MARKER-GATEWAY-READ-IT");
     wait_for_conclusions(&sandbox, 1);
 
-    session.type_bytes(b"/setup llmux\r");
+    session.type_bytes(b"/provider llmux\r");
     session.wait_for("Switched to llmux with");
     session.type_bytes(b"and now?\r");
-    session.wait_for("MARKER-THE-DAEMON-ANSWERED");
+    session.wait_for_answer("MARKER-THE-DAEMON-ANSWERED");
     wait_for_conclusions(&sandbox, 2);
     at_rest(&session);
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    assert_eq!(session.leave().code(), Some(0));
 
     // Upstream's sentence, and nothing after it.
     let text = session.settled_text();
@@ -11962,20 +11982,19 @@ fn a_switch_off_llmux_sends_its_text_and_calls_and_leaves_the_signed_thinking_be
     let mut session = Session::spawn_without_taking_the_terminal(&pty, command);
     session.wait_for(READY);
     session.type_bytes(b"read the notes\r");
-    session.wait_for("MARKER-THE-DAEMON-READ-IT");
+    session.wait_for_answer("MARKER-THE-DAEMON-READ-IT");
     wait_for_conclusions(&sandbox, 1);
 
-    session.type_bytes(b"/setup gateway\r");
+    session.type_bytes(b"/provider gateway\r");
     session.wait_for("Switched to Vercel AI Gateway with");
     session.type_bytes(b"and now?\r");
-    session.wait_for("MARKER-THE-GATEWAY-ANSWERED");
+    session.wait_for_answer("MARKER-THE-GATEWAY-ANSWERED");
     wait_for_conclusions(&sandbox, 2);
     session.type_bytes(b"once more\r");
-    session.wait_for("MARKER-THE-GATEWAY-AGAIN");
+    session.wait_for_answer("MARKER-THE-GATEWAY-AGAIN");
     wait_for_conclusions(&sandbox, 3);
     at_rest(&session);
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    assert_eq!(session.leave().code(), Some(0));
 
     let text = session.settled_text();
     assert!(
@@ -12049,15 +12068,14 @@ fn after_a_switch_the_context_meter_keeps_the_tokens_against_the_new_providers_w
     let mut session = Session::spawn_without_taking_the_terminal(&pty, command);
     session.wait_for(READY);
     session.type_bytes(b"say it\r");
-    session.wait_for("MARKER-GATEWAY-SAID-IT");
+    session.wait_for_answer("MARKER-GATEWAY-SAID-IT");
     wait_for_conclusions(&sandbox, 1);
     on_screen(&session, (24, 120), &["\u{b7} 12k"], &[]);
 
-    session.type_bytes(b"/setup llmux\r");
+    session.type_bytes(b"/provider llmux\r");
     session.wait_for("Switched to llmux with");
     on_screen(&session, (24, 120), &["\u{b7} 12k/200k 6%"], &[]);
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    assert_eq!(session.leave().code(), Some(0));
     assert_eq!(daemon.message_requests().len(), 0, "a turn ran");
 }
 
@@ -12099,19 +12117,18 @@ fn after_a_model_change_on_llmux_no_block_the_earlier_model_signed_is_sent() {
     let mut session = Session::spawn_without_taking_the_terminal(&pty, command);
     session.wait_for(READY);
     session.type_bytes(b"read the notes\r");
-    session.wait_for("MARKER-M1-READ-IT");
+    session.wait_for_answer("MARKER-M1-READ-IT");
     wait_for_conclusions(&sandbox, 1);
     session.type_bytes(b"/model claude-fable-5[1m]\r");
     session.wait_for("Switched to claude-fable-5[1m]");
     session.type_bytes(b"and now?\r");
-    session.wait_for("MARKER-M2-ANSWERED");
+    session.wait_for_answer("MARKER-M2-ANSWERED");
     wait_for_conclusions(&sandbox, 2);
     session.type_bytes(b"once more\r");
-    session.wait_for("MARKER-M2-AGAIN");
+    session.wait_for_answer("MARKER-M2-AGAIN");
     wait_for_conclusions(&sandbox, 3);
     at_rest(&session);
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    assert_eq!(session.leave().code(), Some(0));
 
     let requests = daemon.message_requests();
     assert_eq!(requests.len(), 4);
@@ -12171,7 +12188,7 @@ fn after_a_model_change_on_llmux_no_block_the_earlier_model_signed_is_sent() {
     );
 }
 
-/// A Gateway turn, `/setup llmux`, and a llmux turn that thought before it
+/// A Gateway turn, `/provider llmux`, and a llmux turn that thought before it
 /// called a tool, then an exit: the session the resume tests continue, and
 /// the model llmux was asked in.
 fn a_session_switched_to_llmux(
@@ -12186,16 +12203,15 @@ fn a_session_switched_to_llmux(
         Session::spawn_without_taking_the_terminal(&pty, tui_with_both(sandbox, gateway, daemon));
     session.wait_for(READY);
     session.type_bytes(b"first question\r");
-    session.wait_for("MARKER-GATEWAY-FIRST");
+    session.wait_for_answer("MARKER-GATEWAY-FIRST");
     wait_for_conclusions(sandbox, 1);
-    session.type_bytes(b"/setup llmux\r");
+    session.type_bytes(b"/provider llmux\r");
     session.wait_for("Switched to llmux with");
     session.type_bytes(b"second question\r");
-    session.wait_for("MARKER-DAEMON-SECOND");
+    session.wait_for_answer("MARKER-DAEMON-SECOND");
     wait_for_conclusions(sandbox, 2);
     at_rest(&session);
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    assert_eq!(session.leave().code(), Some(0));
     let ids = sandbox.session_ids();
     assert_eq!(ids.len(), 1, "the switch opened a session");
     let asked = daemon.message_requests();
@@ -12265,11 +12281,10 @@ fn a_session_that_switched_provider_resumes_on_the_provider_it_recorded_whatever
     second.wait_for(READY);
     second.wait_for("session resumed:");
     second.type_bytes(b"third question\r");
-    second.wait_for("MARKER-DAEMON-RESUMED");
+    second.wait_for_answer("MARKER-DAEMON-RESUMED");
     wait_for_conclusions(&sandbox, 3);
     at_rest(&second);
-    second.type_bytes(&[0x04]);
-    assert_eq!(second.wait_exit().code(), Some(0));
+    assert_eq!(second.leave().code(), Some(0));
 
     let requests = daemon.message_requests();
     assert_eq!(requests.len(), 3);
@@ -12359,9 +12374,8 @@ fn a_session_resumed_onto_a_provider_with_nothing_to_authenticate_with_says_so_a
     second.wait_for(missing);
     second.type_bytes(b"third question\r");
     second.wait_for_count(missing, 2);
-    clear_what_came_back(&second, (24, 120), "third question");
-    second.type_bytes(&[0x04]);
-    assert_eq!(second.wait_exit().code(), Some(0));
+    let_go_of_what_was_not_sent(&second, (24, 120));
+    assert_eq!(second.leave().code(), Some(0));
     // The warning's topic, and the hint row's lead for a session with
     // nothing to authenticate with.
     let text = second.settled_text();
@@ -12438,7 +12452,7 @@ fn a_resumed_session_keeps_its_model_and_opening_it_writes_nothing() {
     let mut continued = Session::spawn_without_taking_the_terminal(&pty, resumed());
     continued.wait_for("session resumed:");
     continued.type_bytes(b"second question\r");
-    continued.wait_for("MARKER-CONTINUED");
+    continued.wait_for_answer("MARKER-CONTINUED");
     wait_for_conclusions(&sandbox, 2);
     assert_eq!(continued.quit().code(), Some(0));
     assert_eq!(
@@ -12478,10 +12492,9 @@ fn a_prompt_typed_behind_a_provider_switch_is_titled_by_the_provider_switched_to
     // session and provider in force then (`collectPendingPromptCredential`,
     // `vercel-labs/fx@c1db9191 src/core/app/app_auth_runtime.zig:1840-1842`;
     // `finalizePendingSubmission` -> `snapshotPrompt`, `src/main.zig:1238-1266`,
-    // `:1479-1481`). Here: on llmux, which names no title model, the switch
-    // to the Gateway and a prompt typed before the switch is made. Red
-    // before: the prompt asked at the keystroke, of llmux -- nothing -- and
-    // the session the Gateway answered in kept its derived title.
+    // `:1479-1481`). Here: on llmux, the switch to the Gateway and a prompt
+    // typed before the switch is made. Red before: the prompt asked at the
+    // keystroke, of llmux.
     let gateway = FakeGateway::start(vec![support::fake_gateway::Reply::Sse(
         support::fake_gateway::content_only(&["MARKER-AFTER-THE-SWITCH"]),
     )])
@@ -12504,8 +12517,8 @@ fn a_prompt_typed_behind_a_provider_switch_is_titled_by_the_provider_switched_to
 
     // Both in one write: the prompt is typed before the band can have heard
     // that the switch was made.
-    session.type_bytes(b"/setup gateway\rfix the renderer after the switch\r");
-    session.wait_for("MARKER-AFTER-THE-SWITCH");
+    session.type_bytes(b"/provider gateway\rfix the renderer after the switch\r");
+    session.wait_for_answer("MARKER-AFTER-THE-SWITCH");
     session.wait_for("\u{1b}]0;Renderer After Switch\u{1b}\\");
     let asked = gateway.title_requests();
     assert_eq!(asked.len(), 1, "{asked:?}");
@@ -12513,8 +12526,8 @@ fn a_prompt_typed_behind_a_provider_switch_is_titled_by_the_provider_switched_to
         asked[0].json()["prompt"][1]["content"][0]["text"],
         "fix the renderer after the switch"
     );
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    assert!(daemon.title_requests().is_empty(), "llmux was sent it too");
+    assert_eq!(session.leave().code(), Some(0));
 }
 
 #[test]
@@ -12593,15 +12606,14 @@ fn the_model_menu_lists_the_daemons_models_and_a_choice_is_saved_for_the_next_la
     // Choosing the provider already in force is no switch: upstream's
     // `Already using …` (`app_auth_runtime.zig:1159-1167`), and the profile is
     // not rewritten -- byte for byte -- nor the model the session holds reset.
-    session.type_bytes(b"/setup llmux\r");
+    session.type_bytes(b"/provider llmux\r");
     session.wait_for("Already using llmux.");
     assert_eq!(
         std::fs::read(sandbox.settings_path()).expect("a profile"),
         before,
         "choosing the current provider rewrote the profile"
     );
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    assert_eq!(session.leave().code(), Some(0));
 
     // Written for this provider, beside what setup recorded.
     assert_eq!(
@@ -12621,13 +12633,12 @@ fn the_model_menu_lists_the_daemons_models_and_a_choice_is_saved_for_the_next_la
     });
     again.wait_for(READY);
     on_screen(&again, (24, 80), &["auto \u{b7} plain-model"], &[]);
-    again.type_bytes(&[0x04]);
-    assert_eq!(again.wait_exit().code(), Some(0));
+    assert_eq!(again.leave().code(), Some(0));
 
     // The restart, with a layer above the profile in force. `XFX_MODEL`
     // outranks the file, so the report has to *say so* -- a setup that wrote a
     // model the environment overrides and reported success would be a receipt
-    // for a change with no effect. It starts on the Gateway, so `/setup llmux`
+    // for a change with no effect. It starts on the Gateway, so `/provider llmux`
     // is a real switch rather than the no-op choosing the current provider is.
     let unasked = FakeGateway::start(Vec::new());
     let pty = Pty::open();
@@ -12640,14 +12651,13 @@ fn the_model_menu_lists_the_daemons_models_and_a_choice_is_saved_for_the_next_la
         command
     });
     restarted.wait_for(READY);
-    restarted.type_bytes(b"/setup llmux\r");
+    restarted.type_bytes(b"/provider llmux\r");
     // The caveat lands **before** the selection it is about, so it is read as a
     // qualification of this switch rather than as news about the next thing.
     restarted.wait_for("XFX_MODEL");
     restarted.wait_for("outranks the profile");
     restarted.wait_for("Switched to llmux with");
-    restarted.type_bytes(&[0x04]);
-    assert_eq!(restarted.wait_exit().code(), Some(0));
+    assert_eq!(restarted.leave().code(), Some(0));
 
     // And the write really happened underneath the override.
     assert_eq!(sandbox.settings().expect("a profile")["provider"], "llmux");
@@ -12687,11 +12697,10 @@ fn a_model_the_daemons_catalog_does_not_list_is_applied_and_the_next_turn_uses_i
     session.type_bytes(b"/model unlisted-xyz\r");
     session.wait_for("Switched to unlisted-xyz (effort: default, speed: normal)");
     session.type_bytes(b"say something\r");
-    session.wait_for("MARKER-A-UNLISTED-ANSWERED");
+    session.wait_for_answer("MARKER-A-UNLISTED-ANSWERED");
     session.type_bytes(b"/model m\r");
     session.wait_for("Switched to m-1 (effort: default, speed: normal)");
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    assert_eq!(session.leave().code(), Some(0));
 
     let request = daemon.only_message_request().json();
     assert_eq!(
@@ -12843,9 +12852,8 @@ fn a_bare_model_on_the_gateway_lists_its_catalog_asked_with_the_turns_key() {
     session.type_bytes(b"\x1b[B\r");
     session.wait_for("Switched to anthropic/claude-opus-5 (effort: default, speed: fast)");
     session.type_bytes(b"say something\r");
-    session.wait_for("MARKER-A-MODEL-MENU-ANSWERED");
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    session.wait_for_answer("MARKER-A-MODEL-MENU-ANSWERED");
+    assert_eq!(session.leave().code(), Some(0));
 
     let asked = gateway.catalog_requests();
     // Read once, at launch; the menu and the query used that read.
@@ -12928,7 +12936,7 @@ fn slash_sound_saves_both_switches_and_moves_what_the_next_turn_rings() {
     session.wait_for(READY);
 
     session.type_bytes(b"first\r");
-    session.wait_for("QUIET-ONE");
+    session.wait_for_answer("QUIET-ONE");
     session.type_bytes(b"/sound\r");
     on_screen(&session, (24, 80), &["  sound: on"], &["» sound:"]);
     let on = serde_json::json!({"notifications": {"turn_end": true, "attention_required": true}});
@@ -12949,11 +12957,10 @@ fn slash_sound_saves_both_switches_and_moves_what_the_next_turn_rings() {
     });
 
     session.type_bytes(b"third\r");
-    session.wait_for("QUIET-THREE");
+    session.wait_for_answer("QUIET-THREE");
     session.type_bytes(b"/version\r");
     session.wait_for("version:");
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    assert_eq!(session.leave().code(), Some(0));
 
     // Read once the writer is gone, so an absence is an absence: one bell, and
     // it is between `sound: on` and `sound: off`, which are said nowhere else
@@ -13000,10 +13007,9 @@ fn a_permission_question_rings_the_bell_when_it_opens() {
     session.wait_for(PERMISSION_TITLE);
     session.wait_until("the question's bell", |text| bells(text) >= 1);
     session.type_bytes(b"1");
-    session.wait_for("the edit is done");
+    session.wait_for_answer("the edit is done");
     session.wait_until("the turn's bell", |text| bells(text) >= 2);
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    assert_eq!(session.leave().code(), Some(0));
     let text = session.settled_text();
     assert_eq!(bells(&text), 2, "one for the question, one for the end");
     let asked = text.find(PERMISSION_TITLE).expect("the question");
@@ -13027,11 +13033,10 @@ fn xfx_sound_off_keeps_a_session_silent() {
     session.type_bytes(b"edit the notes\r");
     session.wait_for(PERMISSION_TITLE);
     session.type_bytes(b"1");
-    session.wait_for("the edit is done");
+    session.wait_for_answer("the edit is done");
     session.type_bytes(b"/version\r");
     session.wait_for("version:");
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    assert_eq!(session.leave().code(), Some(0));
     assert_eq!(bells(&session.settled_text()), 0);
     assert_eq!(
         sandbox.settings(),
@@ -13100,18 +13105,17 @@ fn the_effort_column_sends_its_level_to_the_gateway_and_the_next_launch_keeps_it
         &[],
     );
     session.type_bytes(b"say something\r");
-    session.wait_for("MARKER-A-EFFORT-ANSWERED");
+    session.wait_for_answer("MARKER-A-EFFORT-ANSWERED");
     // A model that lists no levels is sent none, and the session keeps its
     // effort for the next one that does. The Enter after the paste has landed,
     // as a key of its own.
     session.type_bytes(b"\x1b[200~/model fake/model-a\x1b[201~");
     on_screen(&session, (40, 120), &["\u{2503} /model fake/model-a"], &[]);
     session.type_bytes(b"\r");
-    session.wait_for("Switched to fake/model-a (effort: low, speed: normal)");
+    session.wait_for("Switched to fake/model-a (effort: default, speed: normal)");
     session.type_bytes(b"say more\r");
-    session.wait_for("MARKER-B-EFFORT-ANSWERED");
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    session.wait_for_answer("MARKER-B-EFFORT-ANSWERED");
+    assert_eq!(session.leave().code(), Some(0));
 
     let requests = gateway.requests();
     assert_eq!(requests.len(), 2, "{requests:?}");
@@ -13150,8 +13154,7 @@ fn the_effort_column_sends_its_level_to_the_gateway_and_the_next_launch_keeps_it
     on_screen(&again, (40, 120), &["\u{2503} /model qqq/unlisted"], &[]);
     again.type_bytes(b"\r");
     again.wait_for("Switched to qqq/unlisted (effort: low, speed: normal)");
-    again.type_bytes(&[0x04]);
-    assert_eq!(again.wait_exit().code(), Some(0));
+    assert_eq!(again.leave().code(), Some(0));
 }
 
 #[test]
@@ -13212,7 +13215,7 @@ fn the_speed_column_and_the_switches_ride_as_upstreams_provider_options() {
     session.type_bytes(b"\x1b[B\x1b[B\r");
     session.wait_for("Switched to openai/gpt-6-astra (effort: default, speed: ultrafast)");
     session.type_bytes(b"say something\r");
-    session.wait_for("MARKER-A-ULTRA-ANSWERED");
+    session.wait_for_answer("MARKER-A-ULTRA-ANSWERED");
     // This fake confirms no tier, so the turn says so under its answer, in
     // upstream's words (`orchestrator.zig:8015-8022`).
     on_screen(
@@ -13237,9 +13240,8 @@ fn the_speed_column_and_the_switches_ride_as_upstreams_provider_options() {
         &["» fast:"],
     );
     session.type_bytes(b"say more\r");
-    session.wait_for("MARKER-B-FAST-ANSWERED");
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    session.wait_for_answer("MARKER-B-FAST-ANSWERED");
+    assert_eq!(session.leave().code(), Some(0));
 
     let requests = gateway.requests();
     assert_eq!(requests.len(), 2, "{requests:?}");
@@ -13271,8 +13273,7 @@ fn the_speed_column_and_the_switches_ride_as_upstreams_provider_options() {
         &["auto \u{b7} gpt-6-astra \u{b7} \u{26a1}\u{fe0e}"],
         &[],
     );
-    again.type_bytes(&[0x04]);
-    assert_eq!(again.wait_exit().code(), Some(0));
+    assert_eq!(again.leave().code(), Some(0));
 }
 
 #[test]
@@ -13300,7 +13301,25 @@ fn a_save_that_fails_is_said_once_for_fast_and_for_effort() {
     let mut session =
         Session::spawn_without_taking_the_terminal(&pty, tui_with(&sandbox, &gateway));
     session.wait_for(READY);
-    session.type_bytes(b"/model openai/gpt-6-astra\r");
+    // Once the catalog is in: before that, Enter takes the name as typed and
+    // asks for no level.
+    session.type_bytes(b"/model ");
+    on_screen(&session, (40, 120), &["         openai/gpt-6-astra"], &[]);
+    session.type_bytes(b"gpt\r");
+    on_screen(
+        &session,
+        (40, 120),
+        &["                            high"],
+        &[],
+    );
+    session.type_bytes(b"\r");
+    on_screen(
+        &session,
+        (40, 120),
+        &["                                 fast"],
+        &[],
+    );
+    session.type_bytes(b"\r");
     session.wait_for("Switched to openai/gpt-6-astra");
     // The band says `Switched to` before the runtime saves the model, so the
     // file is broken only once that save has landed: a save straddling the
@@ -13330,7 +13349,7 @@ fn a_save_that_fails_is_said_once_for_fast_and_for_effort() {
     // The runtime takes both changes before the next turn, so the turn's
     // answer is painted after anything they said.
     session.type_bytes(b"say something\r");
-    session.wait_for("MARKER-AFTER-THE-SAVES");
+    session.wait_for_answer("MARKER-AFTER-THE-SAVES");
     let text = session.wait_until("the turn painted", |text| {
         Screen::painted(text, 40, 120)
             .is_some_and(|screen| screen.find("MARKER-AFTER-THE-SAVES").is_some())
@@ -13340,8 +13359,7 @@ fn a_save_that_fails_is_said_once_for_fast_and_for_effort() {
     let count = |lead: &str| rows.iter().filter(|row| row.starts_with(lead)).count();
     assert_eq!(count("\u{2717} fast:"), 1, "{rows:#?}");
     assert_eq!(count("\u{2717} effort:"), 1, "{rows:#?}");
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    assert_eq!(session.leave().code(), Some(0));
 }
 
 #[test]
@@ -13378,9 +13396,8 @@ fn a_level_chosen_on_llmux_rides_as_output_config_effort() {
     session.type_bytes(b"max\r");
     session.wait_for("Switched to claude-fable-5[1m] (effort: max, speed: normal)");
     session.type_bytes(b"say something\r");
-    session.wait_for("MARKER-A-LLMUX-EFFORT");
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    session.wait_for_answer("MARKER-A-LLMUX-EFFORT");
+    assert_eq!(session.leave().code(), Some(0));
     let request = daemon.only_message_request().json();
     assert_eq!(request["model"], "claude-fable-5[1m]");
     assert_eq!(
@@ -13451,8 +13468,7 @@ fn slash_copy_puts_the_reply_on_the_clipboard_as_the_model_wrote_it() {
     session.type_bytes(b"/copy\r");
     on_screen(&session, (24, 80), &["Failed to copy to clipboard."], &[]);
 
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    assert_eq!(session.leave().code(), Some(0));
 }
 
 /// The text of every assistant message in a captured Gateway request body.
@@ -13513,6 +13529,7 @@ fn a_reply_a_terminal_draws_wider_is_named_on_the_screen_and_kept_as_written_eve
     assert_eq!(logged, vec![reply.to_string()], "{log}");
 
     // `/copy`: the model's bytes.
+    at_rest(&first);
     first.type_bytes(b"/copy\r");
     first.wait_for("Copied to clipboard.");
     assert_eq!(
@@ -13539,8 +13556,7 @@ fn a_reply_a_terminal_draws_wider_is_named_on_the_screen_and_kept_as_written_eve
     ] {
         assert!(report.contains(&needle), "{needle:?} is not in:\n{report}");
     }
-    first.type_bytes(&[0x04]);
-    assert_eq!(first.wait_exit().code(), Some(0));
+    assert_eq!(first.leave().code(), Some(0));
 
     // A resume: the replayed answer is named on the screen, and `/copy`
     // copies the reply the log holds.
@@ -13563,7 +13579,7 @@ fn a_reply_a_terminal_draws_wider_is_named_on_the_screen_and_kept_as_written_eve
 
     // The next request carries the reply as the model wrote it.
     second.type_bytes(b"second question\r");
-    second.wait_for("MARKER-SECOND");
+    second.wait_for_answer("MARKER-SECOND");
     let requests = gateway.requests();
     assert_eq!(requests.len(), 2, "two turns, two requests");
     assert_eq!(
@@ -13573,8 +13589,7 @@ fn a_reply_a_terminal_draws_wider_is_named_on_the_screen_and_kept_as_written_eve
     );
     wait_for_conclusions(&sandbox, 2);
     at_rest(&second);
-    second.type_bytes(&[0x04]);
-    assert_eq!(second.wait_exit().code(), Some(0));
+    assert_eq!(second.leave().code(), Some(0));
 }
 
 #[test]
@@ -13625,8 +13640,7 @@ fn a_code_panels_label_a_terminal_draws_wider_is_named_on_the_screen_and_kept_as
         clipboard.copied().expect("the clipboard was written"),
         reply.as_bytes()
     );
-    first.type_bytes(&[0x04]);
-    assert_eq!(first.wait_exit().code(), Some(0));
+    assert_eq!(first.leave().code(), Some(0));
 
     let pty = Pty::open();
     pty.resize(40, 120);
@@ -13646,7 +13660,7 @@ fn a_code_panels_label_a_terminal_draws_wider_is_named_on_the_screen_and_kept_as
     );
 
     second.type_bytes(b"second question\r");
-    second.wait_for("MARKER-SECOND");
+    second.wait_for_answer("MARKER-SECOND");
     let requests = gateway.requests();
     assert_eq!(requests.len(), 2, "two turns, two requests");
     assert_eq!(
@@ -13656,8 +13670,7 @@ fn a_code_panels_label_a_terminal_draws_wider_is_named_on_the_screen_and_kept_as
     );
     wait_for_conclusions(&sandbox, 2);
     at_rest(&second);
-    second.type_bytes(&[0x04]);
-    assert_eq!(second.wait_exit().code(), Some(0));
+    assert_eq!(second.leave().code(), Some(0));
 }
 
 // -- /image, /images, /paste --------------------------------------------------
@@ -13735,7 +13748,7 @@ fn an_attached_image_is_a_file_part_on_the_gateway_and_rides_with_the_history_ev
     );
     assert_eq!(gateway.request_count(), 0, "the attach reached the model");
     session.type_bytes(b" what is in this image?\r");
-    session.wait_for("MARKER-SEEN");
+    session.wait_for_answer("MARKER-SEEN");
     on_screen(
         &session,
         (40, 120),
@@ -13744,11 +13757,10 @@ fn an_attached_image_is_a_file_part_on_the_gateway_and_rides_with_the_history_ev
     );
     wait_for_conclusions(&sandbox, 1);
     session.type_bytes(b"and now?\r");
-    session.wait_for("MARKER-AGAIN");
+    session.wait_for_answer("MARKER-AGAIN");
     wait_for_conclusions(&sandbox, 2);
     at_rest(&session);
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    assert_eq!(session.leave().code(), Some(0));
 
     // The first request: the text keeps the token, the file part follows with
     // the bytes upstream sent for the same file.
@@ -13826,11 +13838,10 @@ fn an_attached_image_is_a_file_part_on_the_gateway_and_rides_with_the_history_ev
         &[],
     );
     second.type_bytes(b"third\r");
-    second.wait_for("MARKER-RESUMED");
+    second.wait_for_answer("MARKER-RESUMED");
     wait_for_conclusions(&sandbox, 3);
     at_rest(&second);
-    second.type_bytes(&[0x04]);
-    assert_eq!(second.wait_exit().code(), Some(0));
+    assert_eq!(second.leave().code(), Some(0));
     assert_eq!(
         file_parts(&gateway.requests()[2].json()),
         [("image/png".to_string(), SHOT_PNG_BASE64.to_string())]
@@ -13866,10 +13877,10 @@ fn an_image_path_pasted_or_typed_into_a_prompt_is_attached_where_it_stood() {
     );
     assert_eq!(gateway.request_count(), 0, "the paste was sent");
     session.type_bytes(b"\r");
-    session.wait_for("MARKER-PASTED");
+    session.wait_for_answer("MARKER-PASTED");
     wait_for_conclusions(&sandbox, 1);
     session.type_bytes(b"inspect shot.png,\r");
-    session.wait_for("MARKER-TYPED");
+    session.wait_for_answer("MARKER-TYPED");
     wait_for_conclusions(&sandbox, 2);
     on_screen(
         &session,
@@ -13880,8 +13891,7 @@ fn an_image_path_pasted_or_typed_into_a_prompt_is_attached_where_it_stood() {
         ],
         &["shot.png,"],
     );
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    assert_eq!(session.leave().code(), Some(0));
 
     let requests = gateway.requests();
     assert_eq!(
@@ -13920,7 +13930,7 @@ fn a_badge_numbered_like_words_in_its_prompt_is_sent_and_logged_under_a_fresh_nu
     session.type_bytes(b"\x1b[200~shot.png\x1b[201~");
     on_screen(&session, (40, 120), &["\u{2503} [Image 1]"], &[]);
     session.type_bytes(b" duplicate [Image #1]\r");
-    session.wait_for("MARKER-SEEN");
+    session.wait_for_answer("MARKER-SEEN");
     wait_for_conclusions(&sandbox, 1);
     on_screen(
         &session,
@@ -13928,8 +13938,7 @@ fn a_badge_numbered_like_words_in_its_prompt_is_sent_and_logged_under_a_fresh_nu
         &["\u{2503} [Image 2] duplicate [Image #1]"],
         &[],
     );
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    assert_eq!(session.leave().code(), Some(0));
     let body = gateway.requests()[0].json();
     assert_eq!(user_messages(&body), ["[Image #2] duplicate [Image #1]"]);
     assert_eq!(file_parts(&body).len(), 1);
@@ -13988,14 +13997,13 @@ fn read_file_of_an_image_shows_it_to_the_model_on_every_later_request() {
     let mut session = Session::spawn_without_taking_the_terminal(&pty, command);
     session.wait_for(READY);
     session.type_bytes(b"what is in the picture?\r");
-    session.wait_for("MARKER-SEEN");
+    session.wait_for_answer("MARKER-SEEN");
     wait_for_conclusions(&sandbox, 1);
     session.type_bytes(b"and now?\r");
-    session.wait_for("MARKER-AGAIN");
+    session.wait_for_answer("MARKER-AGAIN");
     wait_for_conclusions(&sandbox, 2);
     at_rest(&session);
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    assert_eq!(session.leave().code(), Some(0));
 
     let requests = gateway.requests();
     assert_eq!(requests.len(), 3);
@@ -14042,11 +14050,10 @@ fn a_model_the_catalog_lists_without_vision_is_told_why_the_tool_image_is_not_th
     let mut session = Session::spawn_without_taking_the_terminal(&pty, command);
     session.wait_for(READY);
     session.type_bytes(b"what is in the picture?\r");
-    session.wait_for("MARKER-SEEN");
+    session.wait_for_answer("MARKER-SEEN");
     wait_for_conclusions(&sandbox, 1);
     at_rest(&session);
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    assert_eq!(session.leave().code(), Some(0));
     let requests = gateway.requests();
     let (output, files) = tool_image_parts(&requests[1].json());
     assert!(files.is_empty(), "the image was sent: {}", requests[1].body);
@@ -14092,10 +14099,10 @@ fn an_image_wider_than_a_request_permits_is_withheld_with_upstreams_note_on_ever
     session.type_bytes(b"/image wide.png\r");
     session.wait_for("attached image: wide.png");
     session.type_bytes(b" describe\r");
-    session.wait_for("MARKER-SEEN");
+    session.wait_for_answer("MARKER-SEEN");
     wait_for_conclusions(&sandbox, 1);
     session.type_bytes(b"and now?\r");
-    session.wait_for("MARKER-AGAIN");
+    session.wait_for_answer("MARKER-AGAIN");
     wait_for_conclusions(&sandbox, 2);
     // The transcript is the history: the badge and the words, no note.
     on_screen(
@@ -14104,8 +14111,7 @@ fn an_image_wider_than_a_request_permits_is_withheld_with_upstreams_note_on_ever
         &["\u{2503} [Image 1] describe"],
         &["not sent"],
     );
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    assert_eq!(session.leave().code(), Some(0));
 
     let ids = sandbox.session_ids();
     assert_eq!(ids.len(), 1);
@@ -14154,7 +14160,7 @@ fn a_model_the_catalog_does_not_vouch_for_is_refused_before_any_request() {
         ),
         (
             catalog_tagging(&["tool-use"]),
-            "request failed: SubscriptionNativeImageUnavailable",
+            "This model takes no images, so the image was not sent.",
         ),
     ] {
         let gateway = FakeGateway::start(vec![support::fake_gateway::Reply::Sse(
@@ -14172,14 +14178,13 @@ fn a_model_the_catalog_does_not_vouch_for_is_refused_before_any_request() {
         session.type_bytes(b"/image shot.png\r");
         session.wait_for("attached image: shot.png");
         session.type_bytes(b" what is in this image?\r");
-        on_screen(&session, (40, 120), &["\u{2717} system:", refusal], &[]);
+        on_screen(&session, (40, 120), &[&format!("\u{2717} {refusal}")], &[]);
         assert_eq!(gateway.request_count(), 0, "{refusal}: a request was sent");
         // The catalog read at launch was what decided it, and the answer
         // stays on the screen.
         assert_eq!(gateway.catalog_requests().len(), 1);
         clear_what_came_back(&session, (40, 120), "[Image 2] what is in this image?");
-        session.type_bytes(&[0x04]);
-        assert_eq!(session.wait_exit().code(), Some(0));
+        assert_eq!(session.leave().code(), Some(0));
         assert!(!session.text().contains("UNREACHABLE"));
     }
 }
@@ -14206,11 +14211,10 @@ fn a_session_holding_an_image_is_refused_on_a_model_nobody_vouches_for_even_with
     session.type_bytes(b"/image shot.png\r");
     session.wait_for("attached image: shot.png");
     session.type_bytes(b" look\r");
-    session.wait_for("MARKER-WITH-IMAGE");
+    session.wait_for_answer("MARKER-WITH-IMAGE");
     wait_for_conclusions(&sandbox, 1);
     at_rest(&session);
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    assert_eq!(session.leave().code(), Some(0));
     let ids = sandbox.session_ids();
     assert_eq!(ids.len(), 1);
 
@@ -14232,16 +14236,12 @@ fn a_session_holding_an_image_is_refused_on_a_model_nobody_vouches_for_even_with
     on_screen(
         &again,
         (40, 120),
-        &[
-            "\u{2717} system:",
-            "Unable to verify image support for this model",
-        ],
+        &["✗ Unable to verify image support for this model"],
         &[],
     );
     assert_eq!(second.request_count(), 0, "a request was sent");
     clear_what_came_back(&again, (40, 120), "just words this time");
-    again.type_bytes(&[0x04]);
-    assert_eq!(again.wait_exit().code(), Some(0));
+    assert_eq!(again.leave().code(), Some(0));
 }
 
 #[test]
@@ -14291,8 +14291,7 @@ fn an_answer_and_a_call_cut_at_the_output_limit_say_so_on_the_screen() {
     assert_eq!(daemon.message_requests().len(), 2);
     assert!(!sandbox.workspace.join("a.md").exists());
     at_rest(&session);
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    assert_eq!(session.leave().code(), Some(0));
 }
 
 #[test]
@@ -14321,7 +14320,7 @@ fn llmux_is_sent_anthropics_image_block_and_its_refusal_is_reported_as_it_said_i
     session.type_bytes(b"/image shot.png\r");
     session.wait_for("attached image: shot.png");
     session.type_bytes(b" look\r");
-    session.wait_for("MARKER-DAEMON-SAW");
+    session.wait_for_answer("MARKER-DAEMON-SAW");
     wait_for_conclusions(&sandbox, 1);
     let request = daemon.message_requests()[0].json();
     assert_eq!(
@@ -14335,11 +14334,9 @@ fn llmux_is_sent_anthropics_image_block_and_its_refusal_is_reported_as_it_said_i
     // The daemon decides whether the model reads images; its refusal is the
     // turn's failure, in its own words.
     session.type_bytes(b"again\r");
-    session.wait_for("the llmux daemon returned HTTP 400");
-    session.wait_for("invalid_request_error");
+    session.wait_for("The llmux daemon returned HTTP 400: invalid_request_error");
     clear_what_came_back(&session, (40, 120), "again");
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    assert_eq!(session.leave().code(), Some(0));
 }
 
 #[test]
@@ -14416,8 +14413,7 @@ fn paste_reads_the_clipboard_through_the_tool_on_the_path_and_badges_it() {
     );
     // And the empty composer's Ctrl-D leaves.
     session.type_bytes(&[0x15, 0x7f, 0x15]);
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    assert_eq!(session.leave().code(), Some(0));
     assert_eq!(gateway.request_count(), 0);
 }
 
@@ -14448,6 +14444,11 @@ fn a_clipboard_read_goes_under_the_real_tmp_whatever_tmpdir_says() {
         std::fs::write(&path, format!("#!/bin/sh\n{osascript}")).expect("a fake tool");
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
             .expect("executable");
+        // macOS looks at a new program the first time it runs, for seconds on a
+        // busy machine, and that is not part of the five a read may take.
+        let warm = format!("POSIX file \"{}\"", tools.join("warm.png").display());
+        let ran = xfx::process::status(support::command(&path).args(["-e", &warm]));
+        assert!(ran.expect("the fake tool runs").success());
     }
     let quoted = sandbox.home.join("tmp\"quoted");
     std::fs::create_dir(&quoted).expect("a folder with a quote in its name");
@@ -14529,22 +14530,34 @@ fn slash_trace_writes_a_private_report_and_copies_the_file_rather_than_its_text(
     session.wait_for(READY);
 
     session.type_bytes(b"render the trace fixture\r");
-    // The turn is over once the session is titled by its first prompt. Its
-    // reply is not on the screen yet: the pacer is still draining it (about a
-    // fifth of a second, `pacer::DRAIN_TARGET`), and the report holds what
-    // the screen was given at the keystroke. Red before on Linux, whose
-    // `/trace` was read inside that drain every time: no `] assistant` entry.
+    // Its reply is on the screen, which is what the report holds of it.
+    session.wait_for_answer("TRACE_RENDER_DONE");
     session.wait_for("\u{1b}]0;render the trace fixture\u{1b}\\");
-    session.wait_for("TRACE_RENDER_DONE");
-    session.type_bytes(b"/trace\r");
-    session.wait_for(if cfg!(target_os = "macos") {
+    // A title is asked for once the turn is over, and one that comes back empty
+    // changes nothing on the screen. The report says that it has, so a report
+    // is asked for until it does.
+    let said = if cfg!(target_os = "macos") {
         "Trace copied to clipboard. Review and redact it before sharing."
     } else {
         "Trace saved at"
-    });
-    let reports = clipboard.reports();
-    assert_eq!(reports.len(), 1, "{reports:?}");
-    let path = &reports[0];
+    };
+    let deadline = Instant::now() + WAIT;
+    let mut asked = 0;
+    let (path, report) = loop {
+        let before = clipboard.reports();
+        session.type_bytes(b"/trace\r");
+        asked += 1;
+        session.wait_for_count(said, asked);
+        let mut reports = clipboard.reports();
+        assert_eq!(reports.len(), asked, "{reports:?}");
+        reports.retain(|path| !before.contains(path));
+        let path = reports.remove(0);
+        let report = std::fs::read_to_string(&path).expect("the report");
+        if report.contains("generation: status=failed") {
+            break (path, report);
+        }
+        assert!(Instant::now() < deadline, "no title came back:\n{report}");
+    };
     let name = path.file_name().and_then(|name| name.to_str()).unwrap();
     assert!(
         name.starts_with("xfx-trace-") && name.ends_with(".md"),
@@ -14552,7 +14565,7 @@ fn slash_trace_writes_a_private_report_and_copies_the_file_rather_than_its_text(
     );
     {
         use std::os::unix::fs::PermissionsExt;
-        let mode = std::fs::metadata(path).unwrap().permissions().mode();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
         assert_eq!(
             mode & 0o077,
             0,
@@ -14565,7 +14578,6 @@ fn slash_trace_writes_a_private_report_and_copies_the_file_rather_than_its_text(
         assert_eq!(clipboard.copied_file(), None, "a file copy was tried");
     }
     assert_eq!(clipboard.copied(), None, "the report was copied as text");
-    let report = std::fs::read_to_string(path).expect("the report");
     for needle in [
         "# xfx trace\n".to_string(),
         "\n## Summary\n".to_string(),
@@ -14603,12 +14615,11 @@ fn slash_trace_writes_a_private_report_and_copies_the_file_rather_than_its_text(
     if cfg!(target_os = "macos") {
         session.wait_for("Clipboard copy failed.");
     } else {
-        session.wait_for_count("Trace saved at", 2);
+        session.wait_for_count(said, asked + 1);
     }
-    assert_eq!(clipboard.reports().len(), 2);
+    assert_eq!(clipboard.reports().len(), asked + 1);
 
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    assert_eq!(session.leave().code(), Some(0));
     assert_eq!(gateway.request_count(), 1, "/trace sent a request");
 }
 
@@ -14705,10 +14716,10 @@ fn compact_replaces_the_older_turn_in_every_later_request_and_a_resume_keeps_it(
         Session::spawn_without_taking_the_terminal(&pty, tui_with(&sandbox, &gateway));
     session.wait_for(READY);
     session.type_bytes(b"first question\r");
-    session.wait_for("MARKER-ONE");
+    session.wait_for_answer("MARKER-ONE");
     wait_for_conclusions(&sandbox, 1);
     session.type_bytes(b"second question\r");
-    session.wait_for("MARKER-TWO");
+    session.wait_for_answer("MARKER-TWO");
     wait_for_conclusions(&sandbox, 2);
 
     session.type_bytes(b"/compact\r");
@@ -14735,7 +14746,8 @@ fn compact_replaces_the_older_turn_in_every_later_request_and_a_resume_keeps_it(
     // The notes request writes no frame of its own: the local usage ledger
     // that kept its cost is retired (US-U5), as upstream's is (`a41fc2d4`).
     // The checkpoint follows the second turn's conclusion, and the log holds
-    // one `usage_recorded` per turn.
+    // one `usage_recorded` per turn, beside the one that each of its three
+    // requests has for Ctrl-O. The notes were no turn's, and have none.
     let frames = session_frames(&sandbox);
     let at = frames
         .iter()
@@ -14747,13 +14759,12 @@ fn compact_replaces_the_older_turn_in_every_later_request_and_a_resume_keeps_it(
         "{}",
         frames[at - 1]
     );
-    assert_eq!(
-        frames
-            .iter()
-            .filter(|frame| frame["event"]["kind"] == "usage_recorded")
-            .count(),
-        2
-    );
+    let (requests, turns): (Vec<_>, Vec<_>) = frames
+        .iter()
+        .map(|frame| &frame["event"])
+        .filter(|event| event["kind"] == "usage_recorded")
+        .partition(|event| event["call"].is_object());
+    assert_eq!((requests.len(), turns.len()), (3, 2));
 
     // The checkpoint covers the first turn and keeps its exact texts.
     let frame = checkpoints(&sandbox).remove(0);
@@ -14774,7 +14785,7 @@ fn compact_replaces_the_older_turn_in_every_later_request_and_a_resume_keeps_it(
     // The next request carries the compacted form in place of the first turn,
     // and the second as it was.
     session.type_bytes(b"third question\r");
-    session.wait_for("MARKER-THREE");
+    session.wait_for_answer("MARKER-THREE");
     let next = gateway.requests()[4].json();
     let users = user_messages(&next);
     assert!(
@@ -14811,7 +14822,9 @@ fn compact_replaces_the_older_turn_in_every_later_request_and_a_resume_keeps_it(
             "{word:?} on the full transcript: {full:?}"
         );
     }
-    assert_eq!(full.matches(COMPACTED).count(), 1, "{full:?}");
+    // The page has no marks before its lines, but the time.
+    let compacted = COMPACTED.trim_start_matches("\u{2713} ");
+    assert_eq!(full.matches(compacted).count(), 1, "{full:?}");
     session.type_bytes(&[0x0f]);
     session.wait_until("the band back on the primary plane", |text| {
         text.rfind(LEAVES_ALTERNATE)
@@ -14830,9 +14843,9 @@ fn compact_replaces_the_older_turn_in_every_later_request_and_a_resume_keeps_it(
     resumed.arg("--resume").arg(&id);
     let mut second = Session::spawn_without_taking_the_terminal(&pty, resumed);
     second.wait_for(READY);
-    second.wait_for("MARKER-ONE");
+    second.wait_for_answer("MARKER-ONE");
     second.type_bytes(b"fourth question\r");
-    second.wait_for("MARKER-FOUR");
+    second.wait_for_answer("MARKER-FOUR");
     let users = user_messages(&gateway.requests()[5].json());
     assert!(
         users[0].starts_with("<compacted_conversation>\n"),
@@ -14850,7 +14863,7 @@ fn compact_replaces_the_older_turn_in_every_later_request_and_a_resume_keeps_it(
     // the one that starts over.
     second.type_bytes(b"/clear\r");
     second.type_bytes(b"fifth question\r");
-    second.wait_for("MARKER-FIVE");
+    second.wait_for_answer("MARKER-FIVE");
     let requests = gateway.requests();
     assert_eq!(user_messages(&requests[6].json()), ["fifth question"]);
     for at in [0, 1, 2, 4, 5, 6] {
@@ -14888,10 +14901,10 @@ fn a_compactions_number_goes_on_when_its_notes_break_off_and_another_model_write
         Session::spawn_without_taking_the_terminal(&pty, tui_with(&sandbox, &gateway));
     session.wait_for(READY);
     session.type_bytes(b"first question\r");
-    session.wait_for("MARKER-ONE");
+    session.wait_for_answer("MARKER-ONE");
     wait_for_conclusions(&sandbox, 1);
     session.type_bytes(b"second question\r");
-    session.wait_for("MARKER-TWO");
+    session.wait_for_answer("MARKER-TWO");
     wait_for_conclusions(&sandbox, 2);
     session.type_bytes(b"/compact\r");
 
@@ -14939,7 +14952,7 @@ fn compact_of_one_turn_has_nothing_to_compact_and_asks_nobody() {
     on_screen(&session, (40, 120), &["No context to compact."], &[]);
     on_screen(&session, (40, 120), &[], &["No context to compact."]);
     session.type_bytes(b"just one\r");
-    session.wait_for("MARKER-ONLY");
+    session.wait_for_answer("MARKER-ONLY");
     wait_for_conclusions(&sandbox, 1);
     session.type_bytes(b"/compact\r");
     on_screen(&session, (40, 120), &["No context to compact."], &[]);
@@ -14977,10 +14990,10 @@ fn a_compaction_whose_notes_fail_says_so_on_the_row_and_keeps_the_conversation()
         Session::spawn_without_taking_the_terminal(&pty, tui_with(&sandbox, &gateway));
     session.wait_for(READY);
     session.type_bytes(b"first question\r");
-    session.wait_for("MARKER-ONE");
+    session.wait_for_answer("MARKER-ONE");
     wait_for_conclusions(&sandbox, 1);
     session.type_bytes(b"second question\r");
-    session.wait_for("MARKER-TWO");
+    session.wait_for_answer("MARKER-TWO");
     wait_for_conclusions(&sandbox, 2);
     session.type_bytes(b"/compact\r");
     on_screen(
@@ -15014,7 +15027,7 @@ fn a_compaction_whose_notes_fail_says_so_on_the_row_and_keeps_the_conversation()
         &["Compaction failed. Try /compact again."],
     );
     session.type_bytes(b"third question\r");
-    session.wait_for("MARKER-THREE");
+    session.wait_for_answer("MARKER-THREE");
     let users = user_messages(&gateway.requests()[5].json());
     assert_eq!(
         users,
@@ -15053,10 +15066,10 @@ fn trace_records_a_failed_compaction_and_the_one_after_it() {
     let mut session = Session::spawn_without_taking_the_terminal(&pty, command);
     session.wait_for(READY);
     session.type_bytes(b"first question\r");
-    session.wait_for("MARKER-ONE");
+    session.wait_for_answer("MARKER-ONE");
     wait_for_conclusions(&sandbox, 1);
     session.type_bytes(b"second question\r");
-    session.wait_for("MARKER-TWO");
+    session.wait_for_answer("MARKER-TWO");
     wait_for_conclusions(&sandbox, 2);
     session.type_bytes(b"/compact\r");
     on_screen(
@@ -15072,17 +15085,27 @@ fn trace_records_a_failed_compaction_and_the_one_after_it() {
     // runtime's thread, and `/trace` reads the record on the screen's: a
     // report taken in between is asked for again.
     let deadline = Instant::now() + WAIT;
-    let notice = if cfg!(target_os = "macos") {
-        "Trace copied to clipboard. Review and redact it before sharing."
-    } else {
-        "Trace saved at"
-    };
     let report = loop {
-        let taken = clipboard.reports().len();
+        let taken = clipboard.reports();
         session.type_bytes(b"/trace\r");
-        // Read once the notice says the report is whole.
-        session.wait_for_count(notice, taken + 1);
-        let path = clipboard.reports().pop().expect("a report");
+        // Read once the report is whole: it is on the clipboard then, or a line
+        // says where it is. The status line's own words are no sign of a second
+        // one, since it goes on saying them.
+        let path = loop {
+            let new = clipboard.reports().into_iter().find(|p| !taken.contains(p));
+            let whole = |path: &std::path::PathBuf| {
+                let name = path.file_name().and_then(|n| n.to_str()).expect("a name");
+                match clipboard.copied_file() {
+                    Some(copied) => copied.contains(name),
+                    None => session.text().matches("Trace saved at").count() > taken.len(),
+                }
+            };
+            if let Some(path) = new.filter(whole) {
+                break path;
+            }
+            assert!(Instant::now() < deadline, "no report");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        };
         let report = std::fs::read_to_string(&path).expect("the report");
         if report.contains("event=committed") {
             break report;
@@ -15150,10 +15173,10 @@ fn ctrl_c_stops_a_compaction_that_is_waiting_for_its_notes() {
         Session::spawn_without_taking_the_terminal(&pty, tui_with(&sandbox, &gateway));
     session.wait_for(READY);
     session.type_bytes(b"first question\r");
-    session.wait_for("MARKER-ONE");
+    session.wait_for_answer("MARKER-ONE");
     wait_for_conclusions(&sandbox, 1);
     session.type_bytes(b"second question\r");
-    session.wait_for("MARKER-TWO");
+    session.wait_for_answer("MARKER-TWO");
     wait_for_conclusions(&sandbox, 2);
     session.type_bytes(b"/compact\r");
     on_screen(&session, (40, 120), &["Compacting ", "% ("], &[]);
@@ -15168,7 +15191,7 @@ fn ctrl_c_stops_a_compaction_that_is_waiting_for_its_notes() {
     // The keystroke wrote nothing into the document.
     on_screen(&session, (40, 120), &[], &["Cancelled", "Interrupted"]);
     session.type_bytes(b"third question\r");
-    session.wait_for("MARKER-THREE");
+    session.wait_for_answer("MARKER-THREE");
     // The line sent took the sentence away.
     on_screen(
         &session,
@@ -15201,9 +15224,9 @@ fn compact_with_no_credential_is_not_started_and_asks_nobody() {
         Session::spawn_without_taking_the_terminal(&pty, tui_with(&sandbox, &gateway));
     session.wait_for(READY);
     session.type_bytes(b"first question\r");
-    session.wait_for("MARKER-ONE");
+    session.wait_for_answer("MARKER-ONE");
     session.type_bytes(b"second question\r");
-    session.wait_for("MARKER-TWO");
+    session.wait_for_answer("MARKER-TWO");
     wait_for_conclusions(&sandbox, 2);
     session.type_bytes(b"/quit\r");
     assert_eq!(session.wait_exit().code(), Some(0));
@@ -15219,7 +15242,7 @@ fn compact_with_no_credential_is_not_started_and_asks_nobody() {
     clipboard.reports_into(&mut keyless);
     let mut resumed = Session::spawn_without_taking_the_terminal(&pty, keyless);
     resumed.wait_for(READY);
-    resumed.wait_for("MARKER-TWO");
+    resumed.wait_for_answer("MARKER-TWO");
     resumed.type_bytes(b"/compact\r");
     on_screen(
         &resumed,
@@ -15286,10 +15309,10 @@ fn a_turn_that_reaches_the_compaction_point_is_compacted_before_it_is_sent() {
         Session::spawn_without_taking_the_terminal(&pty, tui_with(&sandbox, &gateway));
     session.wait_for(READY);
     session.type_bytes(b"first question\r");
-    session.wait_for("MARKER-ONE");
+    session.wait_for_answer("MARKER-ONE");
     wait_for_conclusions(&sandbox, 1);
     session.type_bytes(b"second question\r");
-    session.wait_for("MARKER-TWO");
+    session.wait_for_answer("MARKER-TWO");
     wait_for_checkpoints(&sandbox, 1);
     let requests = gateway.requests();
     assert_eq!(requests.len(), 4, "{requests:?}");
@@ -15376,10 +15399,10 @@ fn a_turn_whose_tool_result_reaches_the_compaction_point_is_compacted_before_its
         Session::spawn_without_taking_the_terminal(&pty, tui_with(&sandbox, &gateway));
     session.wait_for(READY);
     session.type_bytes(b"first question\r");
-    session.wait_for("MARKER-ONE");
+    session.wait_for_answer("MARKER-ONE");
     wait_for_conclusions(&sandbox, 1);
     session.type_bytes(b"second question\r");
-    session.wait_for("MARKER-TWO");
+    session.wait_for_answer("MARKER-TWO");
     wait_for_checkpoints(&sandbox, 1);
     let requests = gateway.requests();
     assert_eq!(requests.len(), 5, "{requests:?}");
@@ -15465,9 +15488,9 @@ fn a_turn_whose_tool_result_reaches_the_compaction_point_is_compacted_before_its
     resumed.arg("--resume").arg(&id);
     let mut again = Session::spawn_without_taking_the_terminal(&pty, resumed);
     again.wait_for(READY);
-    again.wait_for("MARKER-TWO");
+    again.wait_for_answer("MARKER-TWO");
     again.type_bytes(b"third question\r");
-    again.wait_for("MARKER-THREE");
+    again.wait_for_answer("MARKER-THREE");
     let after = gateway
         .requests()
         .pop()
@@ -15569,6 +15592,7 @@ fn session_recorded_at_nought(sandbox: &Sandbox, reply: &str) -> String {
             output_tokens: Some(5),
             turn_output_tokens: Some(5),
             counted: None,
+            call: None,
         },
         SessionEvent::TurnConcluded {
             outcome: TurnConclusion::Final {
@@ -15601,9 +15625,9 @@ fn a_gpt_turn_through_llmux_is_on_the_meter_in_the_log_and_in_the_sessions_total
     pty.resize(24, 120);
     let mut session = Session::spawn_without_taking_the_terminal(&pty, command);
     session.wait_for(READY);
-    session.wait_for("MARKER-BEFORE");
+    session.wait_for_answer("MARKER-BEFORE");
     session.type_bytes(b"count this\r");
-    session.wait_for("MARKER-COUNTED");
+    session.wait_for_answer("MARKER-COUNTED");
     wait_for_conclusions(&sandbox, 2);
     on_screen(&session, (24, 120), &["m-1 \u{b7} 12k/200k 6%"], &[]);
     session.type_bytes(b"/quit\r");
@@ -15612,6 +15636,8 @@ fn a_gpt_turn_through_llmux_is_on_the_meter_in_the_log_and_in_the_sessions_total
     let counts: Vec<Value> = session_frames(&sandbox)
         .into_iter()
         .filter(|frame| frame["event"]["kind"] == "usage_recorded")
+        // The turn's, not those of its requests, which add up to it.
+        .filter(|frame| frame["event"]["call"].is_null())
         .map(|frame| frame["event"]["input_tokens"].clone())
         .collect();
     assert_eq!(counts, [Value::from(0), Value::from(12_345)]);
@@ -15645,11 +15671,11 @@ fn llmuxs_count_of_a_gpt_turn_says_when_the_next_request_is_compacted() {
     let mut session = Session::spawn_without_taking_the_terminal(&pty, command);
     session.wait_for(READY);
     session.type_bytes(b"count this\r");
-    session.wait_for("MARKER-COUNTED");
+    session.wait_for_answer("MARKER-COUNTED");
     wait_for_conclusions(&sandbox, 2);
     assert!(checkpoints(&sandbox).is_empty(), "the estimate was past it");
     session.type_bytes(b"and go on\r");
-    session.wait_for("MARKER-AFTER");
+    session.wait_for_answer("MARKER-AFTER");
     wait_for_checkpoints(&sandbox, 1);
     let sent = daemon.message_requests();
     assert_eq!(sent.len(), 2, "{sent:?}");
@@ -15682,7 +15708,7 @@ fn a_resumed_session_has_its_last_count_on_the_meter_and_measures_its_next_reque
     let mut session = Session::spawn_without_taking_the_terminal(&pty, first);
     session.wait_for(READY);
     session.type_bytes(b"count this\r");
-    session.wait_for("MARKER-COUNTED");
+    session.wait_for_answer("MARKER-COUNTED");
     wait_for_conclusions(&sandbox, 2);
     session.type_bytes(b"/quit\r");
     assert_eq!(session.wait_exit().code(), Some(0));
@@ -15700,7 +15726,7 @@ fn a_resumed_session_has_its_last_count_on_the_meter_and_measures_its_next_reque
     let mut session = Session::spawn_without_taking_the_terminal(&pty, second);
     on_screen(&session, (24, 120), &["m-1 \u{b7} 15k/16k 93%"], &[]);
     session.type_bytes(b"and go on\r");
-    session.wait_for("MARKER-AFTER");
+    session.wait_for_answer("MARKER-AFTER");
     wait_for_checkpoints(&sandbox, 1);
     let sent = daemon.message_requests();
     assert_eq!(sent.len(), 2, "{sent:?}");
@@ -15857,7 +15883,7 @@ fn a_session_s_first_turn_too_large_for_the_window_compacts_its_own_reads_when_r
         Session::spawn_without_taking_the_terminal(&pty, tui_with(&sandbox, &gateway));
     session.wait_for(READY);
     session.type_bytes(b"read all three\r");
-    session.wait_for("MARKER-ANSWER");
+    session.wait_for_answer("MARKER-ANSWER");
     wait_for_conclusions(&sandbox, 1);
     let requests = gateway.requests();
     assert_eq!(requests.len(), 6, "{requests:?}");
@@ -15922,10 +15948,10 @@ F1 (T3): MARKER-HANDOFF-77 the files are evidence\n";
         Session::spawn_without_taking_the_terminal(&pty, tui_with(&sandbox, &gateway));
     session.wait_for(READY);
     session.type_bytes(b"hello\r");
-    session.wait_for("MARKER-HELLO");
+    session.wait_for_answer("MARKER-HELLO");
     wait_for_conclusions(&sandbox, 1);
     session.type_bytes(b"read all three\r");
-    session.wait_for("MARKER-ANSWER");
+    session.wait_for_answer("MARKER-ANSWER");
     wait_for_conclusions(&sandbox, 2);
     let requests = gateway.requests();
     assert_eq!(requests.len(), 6, "{requests:?}");
@@ -15999,8 +16025,9 @@ F1 (T3): MARKER-HANDOFF-77 the files are evidence\n";
 
     // The next turn carries the compacted form, then the first turn's
     // message and its answer -- and still none of its reads.
+    at_rest(&session);
     session.type_bytes(b"and now\r");
-    session.wait_for("MARKER-NEXT");
+    session.wait_for_answer("MARKER-NEXT");
     let after = gateway.requests().pop().expect("the next request").json();
     let users = user_messages(&after);
     assert!(
@@ -16038,7 +16065,7 @@ fn a_compaction_that_fails_between_steps_keeps_the_steps_and_says_nothing_of_its
         Session::spawn_without_taking_the_terminal(&pty, tui_with(&sandbox, &gateway));
     session.wait_for(READY);
     session.type_bytes(b"hello\r");
-    session.wait_for("MARKER-HELLO");
+    session.wait_for_answer("MARKER-HELLO");
     wait_for_conclusions(&sandbox, 1);
     session.type_bytes(b"read all three\r");
     on_screen(
@@ -16135,7 +16162,7 @@ fn the_catalog_is_read_at_launch_and_a_session_s_first_turn_is_sized_by_it() {
     }
     assert_eq!(gateway.request_count(), 0);
     session.type_bytes(b"read all three\r");
-    session.wait_for("MARKER-ANSWER");
+    session.wait_for_answer("MARKER-ANSWER");
     wait_for_conclusions(&sandbox, 1);
     let requests = gateway.requests();
     assert_eq!(requests.len(), 5, "{requests:?}");
@@ -16174,7 +16201,7 @@ fn a_prompt_still_too_large_after_a_compaction_is_not_sent_and_ends_in_upstreams
         Session::spawn_without_taking_the_terminal(&pty, tui_with(&sandbox, &gateway));
     session.wait_for(READY);
     session.type_bytes(b"hello\r");
-    session.wait_for("MARKER-HELLO");
+    session.wait_for_answer("MARKER-HELLO");
     wait_for_conclusions(&sandbox, 1);
     let mut paste = b"\x1b[200~".to_vec();
     paste.extend("evidence ".repeat(5_000).trim_end().as_bytes());
@@ -16191,7 +16218,7 @@ fn a_prompt_still_too_large_after_a_compaction_is_not_sent_and_ends_in_upstreams
     on_screen(
         &session,
         (40, 120),
-        &["\u{2717} system: request failed: ContextCapacityExceeded"],
+        &["\u{2717} Request failed: context capacity exceeded"],
         &["Compacting "],
     );
     // Only the first turn's request went; the first turn was compacted.
@@ -16225,10 +16252,10 @@ fn a_request_the_provider_refuses_as_too_large_is_compacted_and_sent_again() {
         Session::spawn_without_taking_the_terminal(&pty, tui_with(&sandbox, &gateway));
     session.wait_for(READY);
     session.type_bytes(b"first question\r");
-    session.wait_for("MARKER-ONE");
+    session.wait_for_answer("MARKER-ONE");
     wait_for_conclusions(&sandbox, 1);
     session.type_bytes(b"second question\r");
-    session.wait_for("MARKER-TWO");
+    session.wait_for_answer("MARKER-TWO");
     wait_for_conclusions(&sandbox, 2);
     let requests = gateway.requests();
     assert_eq!(requests.len(), 3, "{requests:?}");
@@ -16293,7 +16320,7 @@ fn an_automatic_compaction_that_fails_leaves_no_turn_and_a_resume_shows_nothing_
         Session::spawn_without_taking_the_terminal(&pty, tui_with(&sandbox, &gateway));
     session.wait_for(READY);
     session.type_bytes(b"first question\r");
-    session.wait_for("MARKER-ONE");
+    session.wait_for_answer("MARKER-ONE");
     wait_for_conclusions(&sandbox, 1);
     session.type_bytes(b"second question\r");
     on_screen(
@@ -16323,7 +16350,7 @@ fn an_automatic_compaction_that_fails_leaves_no_turn_and_a_resume_shows_nothing_
     resumed.arg("--resume").arg(&id);
     let mut again = Session::spawn_without_taking_the_terminal(&pty, resumed);
     again.wait_for(READY);
-    again.wait_for("MARKER-ONE");
+    again.wait_for_answer("MARKER-ONE");
     on_screen(
         &again,
         (40, 120),
@@ -16367,7 +16394,7 @@ fn ctrl_c_stops_an_automatic_compaction_and_its_turn_and_the_log_says_the_turn_s
         Session::spawn_without_taking_the_terminal(&pty, tui_with(&sandbox, &gateway));
     session.wait_for(READY);
     session.type_bytes(b"first question\r");
-    session.wait_for("MARKER-ONE");
+    session.wait_for_answer("MARKER-ONE");
     wait_for_conclusions(&sandbox, 1);
     session.type_bytes(b"second question\r");
     on_screen(&session, (40, 120), &["Compacting ", "% ("], &[]);
@@ -16396,15 +16423,19 @@ fn ctrl_c_stops_an_automatic_compaction_and_its_turn_and_the_log_says_the_turn_s
         .iter()
         .position(|frame| frame["event"]["text"] == "second question")
         .expect("the stopped turn's prompt was recorded");
-    // The notes request was stopped after it was sent, so it may have reached
-    // a model (`ambiguous_delivery`, `session_usage.zig:43-53@c1db9191`): the
-    // turn writes its frame -- no totals, its summary row's output -- and,
+    // The notes request was stopped after it was sent: its own frame, then,
+    // since it may have reached
+    // a model (`ambiguous_delivery`, `session_usage.zig:43-53@c1db9191`), the
+    // turn's -- no totals, its summary row's output -- and,
     // with the ledger retired (US-U5), nothing about what it cost.
-    let usage = &frames[asked + 1]["event"];
+    let call = &frames[asked + 1]["event"]["call"];
+    assert_eq!(call["notes"], true, "{call}");
+    assert_eq!(call["end"]["kind"], "stopped", "{call}");
+    let usage = &frames[asked + 2]["event"];
     assert_eq!(usage["kind"], "usage_recorded", "{usage}");
     assert!(usage.get("unaccounted").is_none(), "{usage}");
     assert!(usage["turn_output_tokens"].is_u64(), "{usage}");
-    let concluded = &frames[asked + 2]["event"];
+    let concluded = &frames[asked + 3]["event"];
     assert_eq!(concluded["kind"], "turn_concluded", "{concluded}");
     assert_eq!(concluded["outcome"]["kind"], "interrupted");
     // The sentence the user was shown, and whose stop it was in a field of
@@ -16463,8 +16494,7 @@ fn a_quit_right_after_slash_trace_leaves_a_whole_report_or_none_and_no_clipboard
 
     session.type_bytes(b"/trace\r");
     let quit = Instant::now();
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    assert_eq!(session.leave().code(), Some(0));
     let took = quit.elapsed();
     assert!(
         took < std::time::Duration::from_secs(4),
@@ -16579,8 +16609,7 @@ fn a_copy_running_at_the_end_is_given_up_after_the_last_frame_and_before_the_res
         "the copy was not fed the reply"
     );
 
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    assert_eq!(session.leave().code(), Some(0));
     assert!(!alive(tool), "the copy's tool outlived the session");
     let text = session.settled_text();
 
@@ -16653,9 +16682,8 @@ fn a_return_typed_before_the_session_is_a_newline_in_the_composer_as_upstreams_i
     on_screen(&session, (24, 80), &["\u{2503} first"], &[]);
     assert_eq!(gateway.request_count(), 0, "the early Return sent the line");
     session.type_bytes(b"second\r");
-    session.wait_for("MARKER-EARLY-RETURN-ANSWERED");
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    session.wait_for_answer("MARKER-EARLY-RETURN-ANSWERED");
+    assert_eq!(session.leave().code(), Some(0));
     let requests = gateway.requests();
     assert_eq!(requests.len(), 1, "{requests:?}");
     assert!(
@@ -16687,9 +16715,8 @@ fn what_was_typed_before_the_session_took_the_terminal_is_in_the_composer() {
     session.wait_for(READY);
     on_screen(&session, (24, 80), &["\u{2503} typed early"], &[]);
     session.type_bytes(b" and late\r");
-    session.wait_for("MARKER-TYPED-EARLY-ANSWERED");
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    session.wait_for_answer("MARKER-TYPED-EARLY-ANSWERED");
+    assert_eq!(session.leave().code(), Some(0));
     let requests = gateway.requests();
     assert_eq!(requests.len(), 1, "{requests:?}");
     assert!(
@@ -16740,7 +16767,7 @@ fn a_fresh_sessions_first_prompt_is_titled_by_a_model_in_the_window_and_the_log(
         Session::spawn_without_taking_the_terminal(&pty, tui_with(&sandbox, &gateway));
     session.wait_for(READY);
     session.type_bytes(b"fix the renderer please\r");
-    session.wait_for("MARKER-TITLED");
+    session.wait_for_answer("MARKER-TITLED");
     session.wait_for("\u{1b}]0;Fix the renderer\u{1b}\\");
 
     let asked = gateway.title_requests();
@@ -16782,8 +16809,7 @@ fn a_fresh_sessions_first_prompt_is_titled_by_a_model_in_the_window_and_the_log(
             "source": "generated"
         })]
     );
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    assert_eq!(session.leave().code(), Some(0));
 }
 
 #[test]
@@ -16810,10 +16836,9 @@ fn with_session_titles_off_nothing_is_asked_and_the_prompt_titles_the_session() 
         Session::spawn_without_taking_the_terminal(&pty, tui_with(&sandbox, &gateway));
     session.wait_for(READY);
     session.type_bytes(b"keep my own words\r");
-    session.wait_for("MARKER-UNTITLED");
+    session.wait_for_answer("MARKER-UNTITLED");
     session.wait_for("\u{1b}]0;keep my own words\u{1b}\\");
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    assert_eq!(session.leave().code(), Some(0));
     assert!(
         gateway.title_requests().is_empty(),
         "a title was asked for with the switch off"
@@ -16844,7 +16869,7 @@ fn a_title_the_gateway_is_slow_to_name_never_holds_up_the_turn() {
     session.wait_for(READY);
     let asked = Instant::now();
     session.type_bytes(b"name this session slowly\r");
-    session.wait_for("MARKER-NOT-HELD");
+    session.wait_for_answer("MARKER-NOT-HELD");
     let answered = asked.elapsed();
     assert!(
         answered < std::time::Duration::from_secs(15),
@@ -16858,8 +16883,81 @@ fn a_title_the_gateway_is_slow_to_name_never_holds_up_the_turn() {
     assert_eq!(gateway.title_requests().len(), 1, "no title was asked for");
     release.store(true, std::sync::atomic::Ordering::SeqCst);
     session.wait_for("\u{1b}]0;Held Then Given\u{1b}\\");
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    assert_eq!(session.leave().code(), Some(0));
+}
+
+#[test]
+fn a_llmux_session_is_titled_by_its_own_model_and_named_again_by_a_bare_rename() {
+    use support::fake_llmux::{anthropic_answer, described_catalog, CatalogModel, FakeLlmux};
+    let daemon = FakeLlmux::start(vec![support::fake_gateway::Reply::Sse(anthropic_answer(
+        &["MARKER-ANSWERED"],
+    ))])
+    .with_catalog(described_catalog(&[CatalogModel {
+        id: "m-1",
+        aliases: &[],
+        efforts: &["low", "high"],
+        max_context: Some(1_000_000),
+    }]))
+    .with_title("\"Fix the renderer\"");
+    let sandbox = Sandbox::new();
+    let pty = Pty::open();
+    pty.resize(24, 100);
+    let mut session = Session::spawn_without_taking_the_terminal(&pty, {
+        let mut command = sandbox.command_with_llmux(&daemon);
+        command.env("XFX_TUI", "1");
+        command.env_remove("TMUX");
+        command
+    });
+    session.wait_for(READY);
+    session.type_bytes(b"/rename\r");
+    session.wait_for("nothing to name yet: send a message first");
+    session.type_bytes(b"it draws every row twice\r");
+    session.wait_for("MARKER-ANSWERED");
+    session.wait_for("\u{1b}]0;Fix the renderer\u{1b}\\");
+    assert_eq!(daemon.title_requests().len(), 1);
+
+    // The turn's own row comes after the runtime has published what was said in
+    // it, which is what the next title is asked from.
+    session.wait_until("the turn's end", |text| {
+        Screen::painted(text, 24, 100).is_some_and(|screen| {
+            (1..=24).any(|row| {
+                let row = screen.row_text(row).trim().to_string();
+                row.starts_with(|first: char| first.is_ascii_digit()) && row.contains("s (\u{2191}")
+            })
+        })
+    });
+    session.type_bytes(b"/rename\r");
+    session.wait_for("naming the session from its recent messages");
+    session.wait_for("renamed to \"Fix the renderer\"");
+
+    let turn = daemon.only_message_request().json();
+    let asked = daemon.title_requests();
+    assert_eq!(asked.len(), 2, "{asked:?}");
+    let [first, again] = [asked[0].json(), asked[1].json()];
+    for request in [&first, &again] {
+        assert_eq!(request["model"], turn["model"]);
+        assert_eq!(request["max_tokens"], 1024);
+        assert!(request.get("tools").is_none(), "{request}");
+        assert_eq!(request["messages"].as_array().map(Vec::len), Some(1));
+    }
+    let said = |request: &Value| request["messages"][0].to_string();
+    assert!(said(&first).contains("\"it draws every row twice\""));
+    assert!(
+        said(&again).contains("User: it draws every row twice\\n\\nAssistant: MARKER-ANSWERED"),
+        "{again}"
+    );
+    // The catalog has answered by the end of a turn.
+    assert_eq!(again["output_config"]["effort"], "low", "{again}");
+    // The second is the person's own, which a log says with no source.
+    let named = serde_json::json!({"kind": "session_renamed", "title": "Fix the renderer"});
+    let mut generated = named.clone();
+    generated["source"] = "generated".into();
+    let deadline = Instant::now() + WAIT;
+    while renames_on_disk(&sandbox).len() < 2 && Instant::now() < deadline {
+        std::thread::sleep(IDLE_POLL);
+    }
+    assert_eq!(renames_on_disk(&sandbox), [generated, named]);
+    assert_eq!(session.leave().code(), Some(0));
 }
 
 // -- /skills and `$` -----------------------------------------------------------
@@ -17062,8 +17160,7 @@ fn a_dollar_token_sends_upstreams_catalog_and_the_skills_whole_instructions() {
     );
     wait_for_conclusions(&sandbox, 1);
     at_rest(&session);
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    assert_eq!(session.leave().code(), Some(0));
 
     let body = gateway.requests()[0].json();
     assert_eq!(user_messages(&body), ["$demo run it"]);
@@ -17169,7 +17266,7 @@ fn slash_skills_lists_installs_from_a_local_directory_and_never_from_the_network
     on_screen(
         &session,
         (40, 120),
-        &["» skills: Failed to install. Check the source path or URL and try again."],
+        &["» skills: Failed to install. Check the source folder and try again."],
         &[],
     );
     // The installed skill is in the next search. By its whole name: a search
@@ -17202,8 +17299,7 @@ fn slash_skills_lists_installs_from_a_local_directory_and_never_from_the_network
                 && screen.find("$foo").is_none()
         })
     });
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    assert_eq!(session.leave().code(), Some(0));
 }
 
 #[test]
@@ -17262,7 +17358,7 @@ fn a_rule_remembered_before_the_first_prompt_decides_that_prompts_call_without_a
         "a rule before the first prompt wrote a session"
     );
     session.type_bytes(b"write it\r");
-    session.wait_for("MARKER-HELD-DENY");
+    session.wait_for_answer("MARKER-HELD-DENY");
     let id = {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
         loop {
@@ -17281,8 +17377,7 @@ fn a_rule_remembered_before_the_first_prompt_decides_that_prompts_call_without_a
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
     };
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    assert_eq!(session.leave().code(), Some(0));
 
     assert!(
         !sandbox.workspace.join("b.txt").exists(),
@@ -17313,21 +17408,20 @@ fn a_rule_remembered_before_the_first_prompt_decides_that_prompts_call_without_a
 /// hand, as the one that just answered may still be.
 fn open_the_fork_menu(session: &Session) {
     let deadline = Instant::now() + WAIT;
-    let busy = "/fork is available once the current turn finishes";
-    let menu = |text: &str| {
-        Screen::painted(text, 40, 120).is_some_and(|screen| screen.find("enter fork").is_some())
+    let menu = || {
+        let text = session.text();
+        Screen::painted(&text, 40, 120).is_some_and(|screen| screen.find("enter fork").is_some())
     };
     loop {
-        let refusals = session.text().matches(busy).count();
         session.type_bytes(b"/fork\r");
-        let text = session.wait_until("the Fork menu, or `/fork` refused", |text| {
-            menu(text) || text.matches(busy).count() > refusals
-        });
-        if menu(&text) {
-            return;
+        let answered = Instant::now() + std::time::Duration::from_millis(500);
+        while Instant::now() < answered {
+            if menu() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
         }
         assert!(Instant::now() < deadline, "the turn never ended");
-        std::thread::sleep(std::time::Duration::from_millis(50));
     }
 }
 
@@ -17359,19 +17453,16 @@ fn forked_from(sandbox: &Sandbox, id: &str) -> Option<String> {
         .map(str::to_string)
 }
 
-/// Remembers a deny for one exact call before the first prompt, has the second
-/// turn's model make that call -- refused by the rule -- then forks before the
-/// second prompt and sends it again in the fork, whose model makes the same
-/// call. Answers the five requests the turns sent, oldest first: the fork's
-/// tool result is the last.
-///
-/// The fork keeps the first turn, so the rule was in force at the cut: fx
-/// v0.0.16's fork holds it (its `set permissions` line is among the lines
-/// 2..S `openFork` copies, `src/core/session_manager/session.zig:1744-1747`,
-/// `copyFolded`, `:1837-1868@481104fd`).
-fn a_denied_call_made_again_in_a_fork(
+/// Remembers `decision` for one exact call before the first prompt, has the
+/// second turn's model make that call -- which the rule answers -- then forks
+/// before the second prompt and sends it again in the fork, whose model makes
+/// the same call. Answers the five requests the turns sent, oldest first: the
+/// fork's tool result is the last. A call a person is asked about ends no turn,
+/// so none was.
+fn a_call_made_again_in_a_fork(
     sandbox: &Sandbox,
     mode: &str,
+    decision: &str,
     remember: &str,
     tool: &str,
     input: Value,
@@ -17396,6 +17487,7 @@ fn a_denied_call_made_again_in_a_fork(
     command.env("XFX_PERMISSION_MODE", mode);
     let mut session = Session::spawn_without_taking_the_terminal(&pty, command);
     session.wait_for(READY);
+    let question = format!("Remember {decision} for this saved session?");
     session.type_bytes(format!("\x1b[200~{remember}\x1b[201~").as_bytes());
     // The paste is whole in the composer before Enter: a key that follows
     // its end marker in the same read is ignored, not pressed.
@@ -17406,28 +17498,23 @@ fn a_denied_call_made_again_in_a_fork(
         &[],
     );
     session.type_bytes(b"\r");
-    on_screen(
-        &session,
-        (40, 120),
-        &["Remember deny for this saved session?"],
-        &[],
-    );
+    on_screen(&session, (40, 120), &[&question], &[]);
     session.type_bytes(b"\r");
     on_screen(
         &session,
         (40, 120),
         &["saved-session permission rule updated"],
-        &["Remember deny for this saved session?"],
+        &[&question],
     );
     session.type_bytes(b"first prompt\r");
-    session.wait_for("MARKER-ONE");
+    session.wait_for_answer("MARKER-ONE");
     session.type_bytes(b"second prompt\r");
-    session.wait_for("MARKER-TWO");
+    session.wait_for_answer("MARKER-TWO");
 
-    // The menu opens on the newest prompt: Enter forks before it, keeping the
-    // first turn, and puts it back in the composer.
+    // The newest prompt is over the row the menu opens on: Enter forks before
+    // it, keeping the first turn, and puts it back in the composer.
     open_the_fork_menu(&session);
-    session.type_bytes(b"\r");
+    session.type_bytes(b"\x1b[A\r");
     on_screen(
         &session,
         (40, 120),
@@ -17435,7 +17522,7 @@ fn a_denied_call_made_again_in_a_fork(
         &["enter fork"],
     );
     session.type_bytes(b"\r");
-    session.wait_for("MARKER-FORK");
+    session.wait_for_answer("MARKER-FORK");
     // The fork's turn is on disk before the session goes.
     let deadline = Instant::now() + WAIT;
     loop {
@@ -17453,8 +17540,7 @@ fn a_denied_call_made_again_in_a_fork(
         assert!(Instant::now() < deadline, "the fork's turn never concluded");
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    assert_eq!(session.leave().code(), Some(0));
     let requests = gateway.requests();
     assert_eq!(requests.len(), 5, "one request per reply");
     requests
@@ -17476,12 +17562,13 @@ fn tool_result_of(request: &support::fake_gateway::CapturedRequest, id: &str) ->
 fn a_remembered_deny_still_refuses_its_write_in_a_fork_in_auto() {
     // `auto` admits a write inside the workspace on its own; a remembered deny
     // is what stops this one, in the source and -- because the fork carries
-    // the source's remembered denies -- in the fork. Red before: the fork's
+    // the source's rules -- in the fork. Red before: the fork's
     // directory had no `permissions.json`, so `auto` wrote `b.txt`.
     let sandbox = Sandbox::new();
-    let requests = a_denied_call_made_again_in_a_fork(
+    let requests = a_call_made_again_in_a_fork(
         &sandbox,
         "auto",
+        "deny",
         r#"/permissions remember deny write_file {"path":"b.txt","content":"y"}"#,
         "write_file",
         serde_json::json!({"path": "b.txt", "content": "y"}),
@@ -17513,9 +17600,10 @@ fn a_remembered_deny_still_refuses_its_read_in_a_fork_in_ask() {
     // to the model from the fork.
     let sandbox = Sandbox::new();
     std::fs::write(sandbox.workspace.join("secret.txt"), "hunter2\n").expect("the secret");
-    let requests = a_denied_call_made_again_in_a_fork(
+    let requests = a_call_made_again_in_a_fork(
         &sandbox,
         "ask",
+        "deny",
         r#"/permissions remember deny read_file {"path":"secret.txt"}"#,
         "read_file",
         serde_json::json!({"path": "secret.txt"}),
@@ -17539,6 +17627,94 @@ fn a_remembered_deny_still_refuses_its_read_in_a_fork_in_ask() {
             .all(|request| !request.body.contains("hunter2")),
         "the fork read what the source's remembered deny refused"
     );
+}
+
+#[test]
+fn a_remembered_allow_runs_its_command_in_a_fork_without_a_question() {
+    // `ask` asks about every command, so only the source's rule can let this
+    // one by in the fork. Red before: the fork held no allow and asked.
+    let sandbox = Sandbox::new();
+    let requests = a_call_made_again_in_a_fork(
+        &sandbox,
+        "ask",
+        "allow",
+        r#"/permissions remember allow terminal {"action":"exec","command":"echo ran >> made.txt"}"#,
+        "terminal",
+        serde_json::json!({"action": "exec", "command": "echo ran >> made.txt"}),
+    );
+    for (request, id) in [(2, "in-source"), (4, "in-fork")] {
+        let result = tool_result_of(&requests[request], id);
+        assert_ne!(result["output"]["type"], "execution-denied", "{result}");
+    }
+    let made = std::fs::read_to_string(sandbox.workspace.join("made.txt")).expect("it ran");
+    assert_eq!(
+        made, "ran\nran\n",
+        "once in the source and once in the fork"
+    );
+}
+
+#[test]
+fn a_session_another_window_is_working_in_is_forked_with_f_and_goes_on_there() {
+    use support::fake_gateway::{content_only, Reply};
+    let (still_running, release) = Reply::held(Reply::Sse(content_only(&["MARKER-THEIRS"])));
+    let gateway = FakeGateway::start(vec![
+        Reply::Sse(content_only(&["MARKER-ONE"])),
+        still_running,
+        Reply::Sse(content_only(&["MARKER-MINE"])),
+    ]);
+    let sandbox = Sandbox::new();
+    let size = (40, 120);
+    let open = || {
+        let pty = Pty::open();
+        pty.resize(40, 120);
+        let command = tui_with(&sandbox, &gateway);
+        let session = Session::spawn_without_taking_the_terminal(&pty, command);
+        session.wait_for(READY);
+        (pty, session)
+    };
+    let (_theirs, mut first) = open();
+    first.type_bytes(b"first question\r");
+    first.wait_for("MARKER-ONE");
+    wait_for_conclusions(&sandbox, 1);
+    first.type_bytes(b"their next question\r");
+    let deadline = Instant::now() + WAIT;
+    while gateway.request_count() < 2 && Instant::now() < deadline {
+        std::thread::sleep(IDLE_POLL);
+    }
+    let [source] = sandbox.session_ids().try_into().expect("one session");
+
+    let (_mine, mut second) = open();
+    second.type_bytes(b"/resume\r");
+    on_screen(&second, size, &["Sessions 1", "first question"], &[]);
+    second.type_bytes(b"\r");
+    let busy = "This session is open in another xfx. Fork it, or close it there and retry.";
+    let keys = "enter retry     f fork     esc back";
+    on_screen(&second, size, &[busy, keys], &[]);
+    second.type_bytes(b"f");
+    on_screen(
+        &second,
+        size,
+        &[
+            "MARKER-ONE",
+            "session forked: first question (fork)",
+            "Resume the original session with:",
+            &format!("xfx --resume {source}"),
+        ],
+        &["their next question", busy],
+    );
+    let ids = sandbox.session_ids();
+    let made = ids.iter().find(|id| **id != source).expect("a fork");
+    assert_eq!(forked_from(&sandbox, made).as_deref(), Some(&*source));
+    // The other window's turn ends as if nothing had happened.
+    release.store(true, std::sync::atomic::Ordering::SeqCst);
+    first.wait_for("MARKER-THEIRS");
+    second.type_bytes(b"my question\r");
+    second.wait_for("MARKER-MINE");
+    let asked = gateway.requests()[2].json().to_string();
+    assert!(asked.contains("first question"), "{asked}");
+    assert!(!asked.contains("their next question"), "{asked}");
+    assert_eq!(second.quit().code(), Some(0));
+    assert_eq!(first.quit().code(), Some(0));
 }
 
 #[test]
@@ -17588,9 +17764,9 @@ fn a_fork_of_a_fork_keeps_the_deny_and_a_revoke_there_spends_its_own_generation(
         "Revoke this saved-session permission rule?",
     );
     session.type_bytes(b"first prompt\r");
-    session.wait_for("MARKER-ONE");
+    session.wait_for_answer("MARKER-ONE");
     session.type_bytes(b"second prompt\r");
-    session.wait_for("MARKER-TWO");
+    session.wait_for_answer("MARKER-TWO");
     let [source] = sandbox.session_ids().try_into().expect("one session");
 
     // Each fork is before the newest prompt, so it keeps the first turn and
@@ -17599,7 +17775,7 @@ fn a_fork_of_a_fork_keeps_the_deny_and_a_revoke_there_spends_its_own_generation(
     let fork_from = |session: &Session, from: &str, marker: &str| -> String {
         let known = sandbox.session_ids();
         open_the_fork_menu(session);
-        session.type_bytes(b"\r");
+        session.type_bytes(b"\x1b[A\r");
         let deadline = Instant::now() + WAIT;
         let made = loop {
             let fresh: Vec<String> = sandbox
@@ -17618,13 +17794,14 @@ fn a_fork_of_a_fork_keeps_the_deny_and_a_revoke_there_spends_its_own_generation(
             session,
             (40, 120),
             &[
-                &format!("original session xfx --resume {from}"),
+                "Resume the original session with:",
+                &format!("xfx --resume {from}"),
                 "second prompt",
             ],
             &["enter fork"],
         );
         session.type_bytes(b"\r");
-        session.wait_for(marker);
+        session.wait_for_answer(marker);
         made
     };
     let fork1 = fork_from(&session, &source, "MARKER-F1");
@@ -17640,8 +17817,7 @@ fn a_fork_of_a_fork_keeps_the_deny_and_a_revoke_there_spends_its_own_generation(
         r#"/permissions remember deny write_file {"path":"c.txt","content":"z"}"#,
         "Remember deny for this saved session?",
     );
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    assert_eq!(session.leave().code(), Some(0));
 
     // The deny reached the fork of the fork and refused its call.
     let requests = gateway.requests();
@@ -17755,7 +17931,7 @@ fn a_stop_at_a_twenty_question_panel_is_one_cancelled_row_and_the_next_turn_carr
             .collect();
         assert_eq!(cancelled, ["\u{25aa} Cancelled"], "{name}");
         session.type_bytes(b"next\r");
-        session.wait_for("MARKER-NEXT");
+        session.wait_for_answer("MARKER-NEXT");
         session.type_bytes(b"/quit\r");
         assert_eq!(session.wait_exit().code(), Some(0), "{name}");
 
@@ -17854,13 +18030,14 @@ fn a_paste_with_enter_behind_its_marker_on_page_ten_of_twenty_is_kept_and_answer
         &session,
         (40, 120),
         &[
-            "! input: Input that arrived right after the paste was ignored.",
+            "Input that arrived right after the paste was ignored.",
             "3) keepnew",
             "Pick 10?",
-            "Question 10 of 20",
         ],
         &["Pick 11?", "Paste was not applied"],
     );
+    // The note has the row for its few seconds, then the row is the panel's.
+    on_screen(&session, (40, 120), &["Question 10 of 20"], &["Input that"]);
     assert_eq!(
         gateway.request_count(),
         1,
@@ -17872,7 +18049,7 @@ fn a_paste_with_enter_behind_its_marker_on_page_ten_of_twenty_is_kept_and_answer
     session.type_bytes(b"\r");
     on_screen(&session, (40, 120), &["Pick 11?", "Question 11 of 20"], &[]);
     session.type_bytes(b"1111111111111111111");
-    session.wait_for("MARKER-TWENTY");
+    session.wait_for_answer("MARKER-TWENTY");
     session.type_bytes(b"/quit\r");
     assert_eq!(session.wait_exit().code(), Some(0));
 
@@ -17896,8 +18073,27 @@ fn a_paste_with_enter_behind_its_marker_on_page_ten_of_twenty_is_kept_and_answer
 /// Waits for the prompt a failed turn gave back to stand in the composer, and
 /// clears it (`.prd/08-v1.md`, "Draft contract").
 fn clear_what_came_back(session: &Session, size: (usize, usize), prompt: &str) {
-    on_screen(session, size, &[&format!("\u{2503} {prompt}")], &[]);
+    // The prompt's card in the document looks the same, so the last such row is
+    // asked, which is the composer's.
+    let (rows, cols) = size;
+    session.wait_until(&format!("{prompt:?} back in the composer"), |text| {
+        Screen::painted(text, rows, cols).is_some_and(|screen| {
+            (0..rows)
+                .rev()
+                .map(|row| screen.row_text(row))
+                .find(|row| row.starts_with('\u{2503}'))
+                .is_some_and(|row| row.contains(prompt))
+        })
+    });
     session.type_bytes(&[0x15]);
+}
+
+/// Lets go of a prompt that never left, at the row that asks about it. The row
+/// is gone before the next key, which would be Escape's Alt otherwise.
+fn let_go_of_what_was_not_sent(session: &Session, size: (usize, usize)) {
+    on_screen(session, size, &["Enter to send again"], &[]);
+    session.type_bytes(&[0x1b]);
+    on_screen(session, size, &[], &["Enter to send again"]);
 }
 
 /// The composer's text that was not sent, kept over a crash, a quit and a
@@ -18002,7 +18198,7 @@ mod unsent_text {
         on_screen(&back, SIZE, &["\u{2503} half a thought more"], &[]);
         assert_eq!(gateway.request_count(), 0, "a kept draft was sent");
         back.type_bytes(b"\r");
-        back.wait_for("MARKER-SENT");
+        back.wait_for_answer("MARKER-SENT");
         assert_eq!(
             user_messages(&gateway.only_request().json()),
             ["half a thought more"]
@@ -18020,35 +18216,48 @@ mod unsent_text {
         // A command that ends when the test says so, or by itself in time.
         let command = "for n in $(seq 300); do [ -e go ] && break; sleep 0.1; done";
         let input = serde_json::json!({ "action": "exec", "command": command });
-        let gateway = FakeGateway::start(vec![
-            Reply::Sse(sse_body(&[
-                tool_call("t1", "terminal", input),
-                finish("tool-calls"),
-            ])),
-            Reply::Sse(content_only(&["MARKER-AFTER"])),
-        ]);
-        let sandbox = Sandbox::new();
-        let yolo = || {
+        let all = "also the tests\n\nand the docs\n\nhalf a thought";
+        // Two prompts for the turn that runs, which takes them a second after
+        // the command began, and words not sent at all. In a run so slow that
+        // the turn has them first, they are the log's: only the words stay, and
+        // it is tried again for the kill before.
+        let left_behind = || {
+            let gateway = FakeGateway::start(vec![
+                Reply::Sse(sse_body(&[
+                    tool_call("t1", "terminal", input.clone()),
+                    finish("tool-calls"),
+                ])),
+                Reply::Sse(content_only(&["MARKER-AFTER"])),
+            ]);
+            let sandbox = Sandbox::new();
             let mut command = tui_with(&sandbox, &gateway);
             command.env("XFX_PERMISSION_MODE", "yolo");
-            command
+            let (_pty, first) = open(command);
+            first.type_bytes(b"first question\r");
+            on_screen(&first, SIZE, &["Running seq, sleep"], &[]);
+            first.type_bytes(b"also the tests\r");
+            first.type_bytes(b"and the docs\r");
+            first.type_bytes(b"half a thought");
+            let deadline = Instant::now() + WAIT;
+            let kept_all = || drafts(&sandbox).iter().any(|(_, text)| text == all);
+            while !kept_all() && gateway.request_count() == 1 {
+                assert!(Instant::now() < deadline, "{:?}", drafts(&sandbox));
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            if gateway.request_count() > 1 {
+                kept(&sandbox, &["half a thought"]);
+            }
+            killed(first);
+            std::fs::write(sandbox.workspace.join("go"), "").expect("let the command end");
+            (kept_all() && gateway.request_count() == 1).then_some((sandbox, gateway))
         };
-        let (_pty, first) = open(yolo());
-        first.type_bytes(b"first question\r");
-        on_screen(&first, SIZE, &["Running seq, sleep"], &[]);
-        // Two prompts for the turn that runs, which takes them once the
-        // command is over, and words not sent at all.
-        first.type_bytes(b"also the tests\r");
-        kept(&sandbox, &["also the tests"]);
-        first.type_bytes(b"and the docs\r");
-        first.type_bytes(b"half a thought");
-        let all = "also the tests\n\nand the docs\n\nhalf a thought";
-        kept(&sandbox, &[all]);
-        killed(first);
-        std::fs::write(sandbox.workspace.join("go"), "").expect("let the command end");
+        let (sandbox, gateway) = (0..10)
+            .find_map(|_| left_behind())
+            .expect("the turn took the prompts before the kill, ten times");
 
         let id = sandbox.session_ids().remove(0);
-        let mut command = yolo();
+        let mut command = tui_with(&sandbox, &gateway);
+        command.env("XFX_PERMISSION_MODE", "yolo");
         command.arg("--resume").arg(&id);
         let (_pty, mut back) = open(command);
         let shown = [
@@ -18061,7 +18270,7 @@ mod unsent_text {
         on_screen(&back, SIZE, &shown, &[]);
         assert_eq!(gateway.request_count(), 1, "it was sent by itself");
         back.type_bytes(b"\r");
-        back.wait_for("MARKER-AFTER");
+        back.wait_for_answer("MARKER-AFTER");
         // The turn that was left is told as one, then the prompts.
         let request = gateway.requests()[1].json();
         assert!(
@@ -18117,7 +18326,7 @@ mod unsent_text {
         kept(&sandbox, &["half a thought"]);
         // The next prompt goes with the goal, which was not lost with it.
         back.type_bytes(b"\r");
-        back.wait_for("MARKER-DONE");
+        back.wait_for_answer("MARKER-DONE");
         let said = user_messages(&gateway.requests()[1].json());
         assert_eq!(said.last().map(String::as_str), Some("half a thought"));
         assert!(
@@ -18156,7 +18365,7 @@ mod unsent_text {
         on_screen(&back, SIZE, &["Which report?", "2) Yearly"], &[]);
         assert_eq!(gateway.request_count(), 1, "sent before the answer");
         back.type_bytes(b"2");
-        back.wait_for("MARKER-DONE");
+        back.wait_for_answer("MARKER-DONE");
         // The person's answer, and the goal the turn was working on.
         let request = gateway.requests()[1].json();
         assert!(request.to_string().contains("Yearly"), "{request}");
@@ -18179,7 +18388,7 @@ mod unsent_text {
         let sandbox = Sandbox::new();
         let (_pty, first) = open(tui_with(&sandbox, &gateway));
         first.type_bytes(b"first question\r");
-        first.wait_for("MARKER-ONE");
+        first.wait_for_answer("MARKER-ONE");
         wait_for_conclusions(&sandbox, 1);
         first.type_bytes(b"left in one");
         let one = kept(&sandbox, &["left in one"]).remove(0);
@@ -18190,7 +18399,7 @@ mod unsent_text {
         // a session of its own.
         let (_pty, second) = open(tui_with(&sandbox, &gateway));
         second.type_bytes(b"second question\r");
-        second.wait_for("MARKER-TWO");
+        second.wait_for_answer("MARKER-TWO");
         wait_for_conclusions(&sandbox, 2);
         assert_eq!(
             user_messages(&gateway.requests()[1].json()),
@@ -18310,7 +18519,7 @@ mod unsent_text {
             &[],
         );
         session.type_bytes(b"\r");
-        session.wait_for("MARKER-AGAIN");
+        session.wait_for_answer("MARKER-AGAIN");
         let again = gateway.requests()[1].json().to_string();
         // Once, and with no word about a turn that ended: that one was never
         // answered, so the model is not told of it.

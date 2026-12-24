@@ -149,11 +149,22 @@ fn names_exactly(registry: &[SlashSpec], prefix: &str) -> bool {
     names(prefix) || (prefix.ends_with([' ', '\t']) && names(prefix.trim_end_matches([' ', '\t'])))
 }
 
+/// Whether words follow a command that `prefix` names exactly
+/// (`namesCommandWithArguments`, `command_specs.zig` v0.0.21). They are that
+/// command's own, so a row that names a command alone never takes their place:
+/// `/rename name` is a title, though every word of it is in the command's name.
+fn names_with_words(registry: &[SlashSpec], prefix: &str) -> bool {
+    prefix.split_once(BLANKS).is_some_and(|(name, words)| {
+        let known = |spec: &SlashSpec| spec.name == name || spec.aliases.contains(&name);
+        !words.trim_matches(BLANKS).is_empty() && registry.iter().any(known)
+    })
+}
+
 /// The trigger whose menu the user closed, while it is still the trigger.
 ///
-/// Held by the shell across keystrokes. The whole of its job is that a menu
-/// dismissed by Escape does not come back on the next letter of the same word,
-/// and that it *does* come back once the word it belonged to is gone.
+/// Held by the shell until the text changes, whatever the change
+/// (`dismissInlinePicker`, `picker_state.zig:333-339@1790ba8e6`): a caret move
+/// does not bring back a menu that Escape closed.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct Dismissed(Option<Trigger>);
 
@@ -290,7 +301,7 @@ pub(crate) enum PickerOutcome {
     /// The marked row moved. A frame, and nothing else.
     Changed,
     /// This name is what the composer should hold, for the user to go on
-    /// typing after it.
+    /// typing after it: Tab's, and Enter's on a command that needs an argument.
     Complete(&'static str),
     /// This name is the line Enter runs (`input_submit_runtime.zig:1087-1089`
     /// and `:1806-1811`): the menu is gone, and **the keystroke goes on** to
@@ -302,12 +313,12 @@ pub(crate) enum PickerOutcome {
     /// `app_input_runtime.zig:2895-2919`, from Tab at `:1519-1521` and Enter
     /// at `:2820-2839`; `fx-skills-slash-40x120-slash-dem-tab`, `-rel-enter`).
     Bind(Skill),
-    /// Enter on a skill row of a line that is a command's name with a blank
-    /// after it, which no command row answers (`/rename `): the keystroke goes
-    /// on and submits what was typed (`submitSlashPickerSelection`'s
-    /// `matchExact`, `app_input_runtime.zig:2366-2374@481104fd`, then
-    /// `resolveSlashSubmission` with no command to resolve to,
-    /// `input_submit_runtime.zig:1818-1823`).
+    /// Enter on a command's row with words after the command's name, or on a
+    /// skill row of a line that is a command's name with a blank after it,
+    /// which no command row answers (`/rename `): the keystroke goes on and
+    /// submits what was typed (`submitSlashPickerSelection`'s `matchExact`,
+    /// `app_input_runtime.zig:2366-2374@481104fd`, then
+    /// `resolveSlashSubmission`, `command_specs.zig` v0.0.21).
     Typed,
     /// The menu is gone and the draft is untouched. Escape.
     Dismiss,
@@ -332,6 +343,12 @@ pub(crate) struct Picker {
     /// Whether the line is a command's name ([`names_exactly`]): Enter then
     /// runs a command, not a skill.
     exact: bool,
+    /// Whether words follow it ([`names_with_words`]): Enter then sends the
+    /// line, and Tab leaves it.
+    words: bool,
+    /// Whether a blank has been typed after it: a command that needs an
+    /// argument is then sent as it stands ([`Self::enter`]).
+    blank: bool,
     /// An index into [`Self::matches`].
     selected: usize,
     /// The first match in view, as the last move left it.
@@ -382,6 +399,8 @@ impl Picker {
             matches,
             commands: count,
             exact: names_exactly(registry, word),
+            words: names_with_words(registry, word),
+            blank: word.contains([' ', '\t']),
             selected: 0,
             window_start: 0,
         })
@@ -494,6 +513,7 @@ impl Picker {
             }
             PickerAction::Complete => match &self.matches[self.selected] {
                 Entry::Skill(skill) => PickerOutcome::Bind(skill.clone()),
+                Entry::Command(_) if self.words => PickerOutcome::Changed,
                 Entry::Command(found) => PickerOutcome::Complete(found.label),
             },
             PickerAction::Submit => match &self.matches[self.selected] {
@@ -508,14 +528,27 @@ impl Picker {
                 Entry::Skill(_) if self.exact => match self.commands {
                     0 => PickerOutcome::Typed,
                     commands => match &self.matches[self.selected % commands] {
-                        Entry::Command(found) => PickerOutcome::Run(found.label),
+                        Entry::Command(found) => self.enter(found),
                         Entry::Skill(skill) => PickerOutcome::Bind(skill.clone()),
                     },
                 },
                 Entry::Skill(skill) => PickerOutcome::Bind(skill.clone()),
-                Entry::Command(found) => PickerOutcome::Run(found.label),
+                Entry::Command(_) if self.words => PickerOutcome::Typed,
+                Entry::Command(found) => self.enter(found),
             },
             PickerAction::Escape => PickerOutcome::Dismiss,
+        }
+    }
+
+    /// What Enter does with the row `found`: runs it, or writes it with a space
+    /// to wait for the argument it needs. A name with a blank after it was sent
+    /// on purpose, so it runs and says how it is used
+    /// (`submitSlashPickerSelection`, `app_input_runtime.zig:4562-4616@v0.0.21`).
+    fn enter(&self, found: &Match) -> PickerOutcome {
+        if found.spec.requires_args && !self.blank {
+            PickerOutcome::Complete(found.label)
+        } else {
+            PickerOutcome::Run(found.label)
         }
     }
 
@@ -717,6 +750,7 @@ pub(crate) fn completed(name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tui::theme::Drawn as _;
 
     #[test]
     fn a_move_past_either_end_lands_on_the_other_end() {
@@ -781,9 +815,11 @@ mod tests {
             command: Slash::Help,
             name,
             aliases: &[],
+            help_entry: name,
             summary: "a summary",
             category: "General",
             has_args: false,
+            requires_args: false,
         }
     }
 
@@ -1047,6 +1083,26 @@ mod tests {
     }
 
     #[test]
+    fn words_typed_after_a_commands_name_are_kept_by_enter_and_tab() {
+        // `keepsTypedArguments`, `command_specs.zig` v0.0.21: every word of
+        // these is found in the name `/rename`, and is a title all the same.
+        for line in ["/rename name", "  /rename name re", "/rename \"\""] {
+            let mut open = Picker::open(line, &[]).expect("the row of /rename");
+            assert_eq!(labels(&open), ["/rename"], "{line:?}");
+            assert_eq!(open.apply(PickerAction::Submit), PickerOutcome::Typed);
+            assert_eq!(open.apply(PickerAction::Complete), PickerOutcome::Changed);
+        }
+        for line in ["/rename ", "/renam"] {
+            let mut open = Picker::open(line, &[]).expect("the row of /rename");
+            assert_eq!(
+                open.apply(PickerAction::Submit),
+                PickerOutcome::Run("/rename"),
+                "{line:?}"
+            );
+        }
+    }
+
+    #[test]
     fn picker_rows_and_height_come_from_one_layout() {
         for (rows, cols) in [(24_u16, 80_u16), (7, 20), (40, 200), (10, 24), (13, 30)] {
             for query in ["/", "/e", "/q", "/exit"] {
@@ -1124,7 +1180,7 @@ mod tests {
     #[test]
     fn a_bare_slash_has_five_commands_and_the_remaining_count() {
         let picker = Picker::open("/", &[]).unwrap();
-        let rows = picker.rows(120, 40, 0, PALETTE, true);
+        let rows = picker.rows(120, 40, 0, PALETTE, true).drawn();
         assert_eq!(rows.len(), 8);
         assert_eq!(rows[0], format!("{DIM}commands{RESET}"));
         assert_eq!(rows[1], "");
@@ -1142,7 +1198,7 @@ mod tests {
 
     #[test]
     fn the_marked_row_is_bright_and_the_rest_are_dim() {
-        let rows = walked("/", 2).rows(120, 40, 0, PALETTE, true);
+        let rows = walked("/", 2).rows(120, 40, 0, PALETTE, true).drawn();
         assert!(rows[4].starts_with(&format!("{MARKED}  /new ")));
         assert!(rows[4].ends_with(&format!("Session{RESET}")));
         assert!(rows[4].contains("start a fresh session"));
@@ -1163,7 +1219,7 @@ mod tests {
         assert_eq!(picker.layout(40, 0).window, Window { start: 0, end: 5 });
         picker.apply(PickerAction::Down);
         assert_eq!(picker.layout(40, 0).window, Window { start: 1, end: 6 });
-        let rows = picker.rows(120, 40, 0, PALETTE, true);
+        let rows = picker.rows(120, 40, 0, PALETTE, true).drawn();
         assert!(rows[6].starts_with(MARKED));
         assert!(plain(&rows[6]).starts_with(&format!("  {}", SLASH_REGISTRY[5].name)));
         assert_eq!(
@@ -1172,7 +1228,7 @@ mod tests {
         );
         picker.apply(PickerAction::Up);
         assert_eq!(picker.layout(40, 0).window, Window { start: 1, end: 6 });
-        assert!(picker.rows(120, 40, 0, PALETTE, true)[5].starts_with(MARKED));
+        assert!(picker.rows(120, 40, 0, PALETTE, true).drawn()[5].starts_with(MARKED));
         let last = SLASH_REGISTRY.len() - 1;
         while picker.selected < last {
             picker.apply(PickerAction::Down);
@@ -1184,7 +1240,7 @@ mod tests {
                 end: last + 1
             }
         );
-        let rows = picker.rows(120, 40, 0, PALETTE, true);
+        let rows = picker.rows(120, 40, 0, PALETTE, true).drawn();
         assert!(plain(&rows[6]).starts_with("  /quit"));
         assert!(rows[7].is_empty());
         picker.apply(PickerAction::Down);
@@ -1213,7 +1269,7 @@ mod tests {
     #[test]
     fn a_filtered_menu_keeps_its_height_with_blank_rows() {
         let picker = Picker::open("/q", &[]).expect("one command");
-        let rows = picker.rows(120, 40, 0, PALETTE, true);
+        let rows = picker.rows(120, 40, 0, PALETTE, true).drawn();
         assert_eq!(rows.len(), 8, "the menu shrank with the list");
         // No `type to filter` once something is typed, and no range while
         // everything fits.
@@ -1230,7 +1286,7 @@ mod tests {
     #[test]
     fn a_screen_with_two_rows_or_fewer_drops_the_header() {
         let picker = Picker::open("/", &[]).expect("every command");
-        let rows = picker.rows(80, 12, 0, PALETTE, true);
+        let rows = picker.rows(80, 12, 0, PALETTE, true).drawn();
         assert_eq!(rows.len(), 2);
         assert!(rows[0].starts_with(MARKED), "{rows:?}");
         assert!(plain(&rows[0]).starts_with("  /help"), "{rows:?}");
@@ -1238,10 +1294,10 @@ mod tests {
             plain(&rows[1]),
             format!("  ↓ {} more", SLASH_REGISTRY.len() - 1)
         );
-        let rows = picker.rows(80, 11, 0, PALETTE, true);
+        let rows = picker.rows(80, 11, 0, PALETTE, true).drawn();
         assert_eq!(rows.len(), 1);
         assert!(plain(&rows[0]).starts_with("  /help"));
-        let rows = picker.rows(80, 13, 0, PALETTE, true);
+        let rows = picker.rows(80, 13, 0, PALETTE, true).drawn();
         assert_eq!(rows.len(), 3);
         assert_eq!(plain(&rows[0]), "commands");
         assert_eq!(rows[1], "");
@@ -1266,8 +1322,8 @@ mod tests {
         // (`fx-settings-cats-40x120-popup-off`: `  /help     show available
         // slash commands` and nothing at the right).
         let picker = Picker::open("/", &[]).expect("all");
-        let shown = picker.rows(120, 40, 0, PALETTE, true);
-        let hidden = picker.rows(120, 40, 0, PALETTE, false);
+        let shown = picker.rows(120, 40, 0, PALETTE, true).drawn();
+        let hidden = picker.rows(120, 40, 0, PALETTE, false).drawn();
         assert_eq!(shown[0], hidden[0], "the header does not change");
         assert!(
             plain(&shown[2]).trim_end().ends_with("General"),

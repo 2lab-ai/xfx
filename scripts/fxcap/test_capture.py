@@ -1993,10 +1993,11 @@ class Verbs(unittest.TestCase):
         self.assertIn("guards:", r.stdout, "the guards still ran")
 
     # A row the stub's shell puts up for a while and takes away, as a binary's
-    # timer does: `X[1]*Y`, printed a second after Enter and cleared 1.5 s
-    # later. The typed line holds `X[%s]*Y`, never the row itself; and the
+    # timer does: `X[1]*Y`, printed a second after Enter and cleared 4 s
+    # later, so that a loaded machine still looks in time. The typed line
+    # holds `X[%s]*Y`, never the row itself; and the
     # row has `[` and `*` in it, which a glob would not match as themselves.
-    ROW_FOR_A_WHILE = "type sleep 1; printf 'X[%s]*Y\\n' 1; sleep 1.5; clear; printf 'after-%s\\n' it\nkey Enter\n"
+    ROW_FOR_A_WHILE = "type sleep 1; printf 'X[%s]*Y\\n' 1; sleep 4; clear; printf 'after-%s\\n' it\nkey Enter\n"
 
     def test_until_waits_for_a_row_to_come_and_then_to_go(self):
         r = capture("wait 0.5\n" + self.ROW_FOR_A_WHILE + "until shown X[1]*Y\nsnap on\nuntil gone X[1]*Y\nsnap off\n")
@@ -2006,10 +2007,11 @@ class Verbs(unittest.TestCase):
         shown = re.search(r"until shown 'X\[1\]\*Y': after (\d+\.\d\d) s, (\d+\.\d\d) s since launch\n", r.stdout)
         gone = re.search(r"until gone 'X\[1\]\*Y': after (\d+\.\d\d) s, (\d+\.\d\d) s since launch\n", r.stdout)
         self.assertTrue(shown and gone, r.stdout)
-        # Each waited for the screen, not for a second count: the row came
-        # about a second after Enter and went about 1.5 s after that.
-        self.assertGreater(float(shown.group(1)), 0.5)
-        self.assertGreater(float(gone.group(1)), 1.0)
+        # Each waited for the screen, not for a second count: the row comes no
+        # sooner than 1.5 s after the launch and goes no sooner than 5.5 s after
+        # it, however late a loaded machine looks.
+        self.assertGreater(float(shown.group(2)), 1.4)
+        self.assertGreater(float(gone.group(2)), 5.4)
         self.assertGreater(float(gone.group(2)), float(shown.group(2)))
 
     def test_until_fails_the_run_when_the_row_never_comes(self):
@@ -2032,10 +2034,10 @@ class Verbs(unittest.TestCase):
         self.assertIn("guards:", r.stdout, "the guards still ran")
 
     def test_until_gone_says_never_seen_when_its_text_was_not_there_at_all(self):
-        # The row is up for 1.5 s: gone before the `until gone` first looks.
+        # The row is up for 4 s: gone before the `until gone` first looks.
         # An `until shown` of this run saw it, so it came and went; the other
         # text no `until` ever saw.
-        r = capture("wait 0.5\n" + self.ROW_FOR_A_WHILE + "until shown X[1]*Y\nwait 2.5\nuntil gone X[1]*Y\nuntil gone not-on-this-screen\nsnap a\n")
+        r = capture("wait 0.5\n" + self.ROW_FOR_A_WHILE + "until shown X[1]*Y\nwait 5\nuntil gone X[1]*Y\nuntil gone not-on-this-screen\nsnap a\n")
         self.assertEqual(r.code, 0, r.stdout + r.stderr)
         self.assertRegex(r.stdout, r"until gone 'X\[1\]\*Y': after \d+\.\d\d s, \d+\.\d\d s since launch\n")
         self.assertRegex(r.stdout, r"until gone 'not-on-this-screen': after \d+\.\d\d s, \d+\.\d\d s since launch; never seen\n")

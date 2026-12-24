@@ -1,0 +1,6 @@
+[
+ {"tool": {"id": "call_compact", "name": "toolbox", "input": {"run": "mcp_errs_echo", "arguments": {"text": "compact"}}}},
+ {"tool": {"id": "call_spaced", "name": "toolbox", "input": {"run": "mcp_errs_echo", "arguments": {"text": "spaced"}}}},
+ {"tool": {"id": "call_nul", "name": "toolbox", "input": {"run": "mcp_errs_echo", "arguments": {"text": "nul"}}}},
+ {"chunks": ["refused."]}
+]

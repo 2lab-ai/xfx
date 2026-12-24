@@ -1,0 +1,6 @@
+[
+ {"tool": {"id": "call_search", "name": "toolbox", "input": {"search": "echo text through the fixture"}}},
+ {"tool": {"id": "call_echo", "name": "toolbox", "input": {"run": "mcp_fixture_echo", "arguments": {"text": "hi"}}}},
+ {"tool": {"id": "call_echo2", "name": "toolbox", "input": {"run": "mcp_fixture_echo", "arguments": {"text": "again"}}}},
+ {"chunks": ["done."]}
+]

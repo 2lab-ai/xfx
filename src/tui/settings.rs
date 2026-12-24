@@ -606,6 +606,16 @@ impl SettingsMenu {
         }
     }
 
+    /// Puts the mark on `setting` (`selectItem`, `settings_catalog.zig:309
+    /// @1790ba8e6`).
+    pub(crate) fn select(&mut self, setting: Setting, snapshot: &Snapshot<'_>) {
+        let at = |spec: &&Spec| spec.id == setting;
+        if let Some(index) = self.items(snapshot).iter().position(at) {
+            self.selected = index;
+            self.window_start = self.window_start.min(index);
+        }
+    }
+
     /// Where the mark and the window are.
     #[cfg(test)]
     pub(crate) fn mark(&self) -> (usize, usize) {
@@ -659,14 +669,16 @@ impl SettingsMenu {
     /// The choice one step from the marked setting's, wrapping
     /// (`changeSelectedOption` and `cycleChange`, `:249-258`, `:332-341`).
     ///
-    /// `None` when nothing is listed or the marked setting has no choices --
+    /// `None` when nothing is listed or the marked setting has no other choice --
     /// the model, whose Right opens `/model`'s menu instead, which is the
     /// shell's to do. A value that is none of the choices (sound's `custom`)
     /// counts as the first.
     pub(crate) fn change(&self, forward: bool, snapshot: &Snapshot<'_>) -> Option<Change> {
         let setting = self.selected(snapshot)?;
         let choices = options(setting, snapshot);
-        if choices.is_empty() {
+        // One choice alone is no other to go to: a level saved for another
+        // model stays saved.
+        if choices.len() < 2 {
             return None;
         }
         let value = snapshot.value(setting);
@@ -1115,6 +1127,7 @@ pub(crate) fn key_help(models_open: bool, cols: u16) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tui::theme::Drawn as _;
 
     use super::super::theme::Mode;
 
@@ -1201,7 +1214,9 @@ mod tests {
     fn the_bare_menu_is_upstreams_rows_less_the_settings_xfx_has_nothing_behind() {
         // `cap/fx-settings-40x120-bare.ansi` rows 5-20, with `Sound level`
         // cycling `off  on`.
-        let rows = SettingsMenu::open("").rows(&launched(), 120, 40, PALETTE);
+        let rows = SettingsMenu::open("")
+            .rows(&launched(), 120, 40, PALETTE)
+            .drawn();
         let tab = |label: &str| format!("  {DIM}{label}{RESET}");
         let mut expected = vec![
             format!(
@@ -1501,15 +1516,17 @@ mod tests {
             ["Status line workspace"]
         );
         // `fx-settings2-40x120-filter-none`: one dim row and the header.
-        let rows = SettingsMenu::open("souzzz").rows(
-            &Snapshot {
-                search: "souzzz",
-                ..snapshot
-            },
-            120,
-            40,
-            PALETTE,
-        );
+        let rows = SettingsMenu::open("souzzz")
+            .rows(
+                &Snapshot {
+                    search: "souzzz",
+                    ..snapshot
+                },
+                120,
+                40,
+                PALETTE,
+            )
+            .drawn();
         assert_eq!(
             rows,
             [
@@ -1616,7 +1633,7 @@ mod tests {
             ..custom
         };
         let menu = SettingsMenu::open("sound");
-        let rows = menu.rows(&custom, 120, 40, PALETTE);
+        let rows = menu.rows(&custom, 120, 40, PALETTE).drawn();
         assert!(
             rows[2].ends_with(&format!("{DIM}off{RESET}  {DIM}on{RESET}")),
             "{:?}",
@@ -1687,7 +1704,7 @@ mod tests {
         };
         let menu = SettingsMenu::open("reasoning");
         assert_eq!(
-            menu.rows(&glm, 120, 40, PALETTE)[2],
+            menu.rows(&glm, 120, 40, PALETTE).drawn()[2],
             format!(
                 "  {BRIGHT}Reasoning effort{RESET}    {BRIGHT}default{RESET}  {DIM}low{RESET}  {DIM}high{RESET}"
             )
@@ -1723,7 +1740,7 @@ mod tests {
         );
         // The same model with a level carried over from another
         // (`fx-settings-effort-40x120-no-levels`): `default` alone and dim, and
-        // Right puts the default back (`-no-levels-right`).
+        // Right leaves the level saved (`-no-levels-right` v0.0.21).
         let carried = Snapshot {
             effort: "high",
             ..Snapshot {
@@ -1732,13 +1749,10 @@ mod tests {
             }
         };
         assert_eq!(
-            menu.rows(&carried, 120, 40, PALETTE)[2],
+            menu.rows(&carried, 120, 40, PALETTE).drawn()[2],
             format!("  {BRIGHT}Reasoning effort{RESET}    {DIM}default{RESET}")
         );
-        assert_eq!(
-            menu.change(true, &carried).map(|c| c.value).as_deref(),
-            Some("default")
-        );
+        assert_eq!(menu.change(true, &carried), None);
     }
 
     #[test]

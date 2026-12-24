@@ -9,8 +9,48 @@ upstream `fx`.** What is and is not implemented lives in
 
 ## [Unreleased]
 
+## [1.0.0] - 2026-12-24
+
+xfx keeps working on a task until it is done. A busy provider, a lost connection, a long
+command or a cut answer no longer ends the turn, text you did not send comes back after a
+crash, and `/goal` goes on until the model says that the task is done. The screen follows
+fx v0.0.21.
+
+**Before you upgrade from 0.3.0:**
+
+- `auto`, the default mode, asks you about what it does not run by itself, such as your
+  tests. It refused before. A script that reads the plain output of `xfx ask` on a
+  terminal now waits for your answer; `< /dev/null` keeps the refusal.
+- A command runs until it ends, and a turn has no step limit. Set `max_agent_steps` if you
+  want one.
+- A command that needs a shell runs in `/bin/bash`. An "always" you gave such a command is
+  asked about again, once.
+- A session that used a goal cannot be opened by 0.3.0. Your settings and your other
+  sessions can.
+- `/setup` is `/provider` now. `xfx setup` stays.
+- From 1.0, the session logs, the settings, the JSON events and the exit codes keep their
+  meaning until 2.0. The README says what is not promised.
+
 ### Added
 
+- `xfx --bash-only`, and `xfx ask --bash-only`, give the model the terminal and no other
+  tool. It works by composing commands and by small scripts that it writes and uses
+  again. The permissions are the same.
+- `/fork` can start after the last answer: `Fork at this exact point`, the row it
+  opens on. A session another xfx has open can be forked from `/resume` with `f`.
+- A fork keeps every permission rule of the session it was made from, allows and
+  denies, as they stand. It holds nothing wider.
+- `/rename` with no title has a model name the session from its newest messages.
+- Sessions on llmux get a title from a model too: one request to the session's own
+  model at its lowest effort. `/settings` turns it off with `Session titles`.
+- `/theme` chooses the colors: xfx's default, your terminal's own (`off`), `light`
+  or `dark`, and four that ship, `geist`, `breadbin`, `dotmatrix` and `beige`. The
+  screen shows each one as you move through the list. Enter keeps it, Esc goes back.
+- Your own themes go in `~/.xfx/themes`, in fx's format or VS Code's. An edit shows
+  within two seconds, and one xfx cannot read says what is wrong and changes nothing.
+  Text a theme would hide in its background is drawn in black or white.
+- An answer shows word by word, with its bold, code and links, while the line is
+  still being written. A paragraph appeared only when it ended.
 - `/goal` and `xfx goal` keep working on a task until the model closes it, needs
   input or stops making progress, and say which it was. `xfx goal` takes the
   permission flags of `xfx ask`: `--auto`, `--full-access`, `--yolo`, `--add-dir`.
@@ -43,6 +83,8 @@ upstream `fx`.** What is and is not implemented lives in
   links stay. `xfx ask` takes `--no-color`; its answer is plain text either way.
 - A command the model runs is told by `COLORFGBG` whether your terminal is light
   or dark, when the terminal said so.
+- `/fast on` and `/fast off` set Fast mode. A bare `/fast` still switches it.
+- `/help` finds a command by the arguments it takes: `llmux` finds `/provider`.
 - `/copy ` lists the commands, code blocks, tables and other blocks of the last three
   answers, and copies the one you pick. A command is copied without its `$ ` prompt
   and its output. A bare `/copy` still copies the whole last answer.
@@ -51,6 +93,35 @@ upstream `fx`.** What is and is not implemented lives in
 
 ### Fixed
 
+- A window that changes size shows the conversation laid out for the new size: text,
+  tables, code and tool rows. Lines cut by a narrower window came back cut, and up to
+  eleven lines were lost for good when a tmux window was made shorter and then taller.
+  Nothing of what your shell printed before xfx is erased.
+- Typing stays quick in a turn that changes hundreds of files.
+- The blank row over an answer stays when its first paragraph arrives at once.
+- `/stats` counts the footer's rows and the pieces of an answer. Both read 0 before.
+- Forking a very large session no longer reads it whole into memory.
+- A prompt sent right after launch gets its session a title. It used to be missed when
+  it came before the session was ready.
+- `/rename name` names the session `name`. Enter used to drop what followed a
+  command when every word of it was found in the command's name.
+- `/fast` and `/ultrafast` in a session started with `XFX_MODEL` no longer write
+  that model into your settings.
+- The footer shows `⚡︎` when your turns run in Fast mode, after a resume too, and
+  not when the model has none.
+- `/skills` and the list after `/allowlist add tool ` and `/sound ` no longer offer
+  what xfx refuses.
+- A prompt that a failed turn gives back is kept when you leave at that moment, and one
+  the model has already been given does not come back after a crash.
+- A second Ctrl+C at the moment a turn of `xfx ask` or the line shell ended could leave
+  the terminal marking pastes for your shell.
+- Escape twice clears the draft only when nothing was typed in between.
+- xfx says at launch when a session cannot be saved because `HOME` is not set.
+- A session whose images are missing or cannot be read says so. It said `xfx: Io` or
+  `xfx: InvalidSessionFormat`, which `--json` still does.
+- `/settings` finds a model by its name.
+- `/model` says `effort: default` for a model that has no effort levels. It named the
+  level of the model before, which was not sent.
 - Closing a menu gives back what you had typed, with its pictures and pasted
   text. Escape and Ctrl+C close every menu, and so does Ctrl+D when nothing is
   typed in it. None of them quits xfx any more, and Ctrl+O no longer hides a menu.
@@ -128,6 +199,17 @@ upstream `fx`.** What is and is not implemented lives in
 
 ### Changed
 
+- The question about a command says where it would run in words, as in `runs in
+  /bin/bash, in the folder api`. It said `terminal.exec shell=/bin/bash cwd=api`.
+- A failed request is said in the provider's own words and no longer as its JSON.
+- Short notes, such as a paste that was not taken, stand beside the footer for some
+  seconds. They were lines of the conversation.
+- `/allowlist` calls its two tables `workspace` and `global`, and a saved setting
+  says `global settings`. They were `local` and `user`, which `/allowlist` still
+  reads. No rule moves.
+- Enter on `/image` in the command list writes it and waits for the path.
+- `/credits` says that it is checking. It said nothing until the answer came.
+- The command list says what `/copy` and `/stats` do as they are now.
 - On `TERM=dumb` a bare `xfx` says that it needs a terminal that moves its cursor
   and exits 1. It drew a session there that nobody could read.
 - `auto`, the default mode, asks you instead of refusing. What it does not run by
@@ -158,6 +240,12 @@ upstream `fx`.** What is and is not implemented lives in
 - In `.mcp.json`, a variable that is set to nothing is its value and no longer
   takes the default after `:-`. In both files `$${` is a literal `${`.
 
+### Removed
+
+- `/setup`. It says to use `/provider`, which takes the same words. `xfx setup`
+  stays.
+- `/alias`, which only said that aliases cannot be set.
+
 ### Security
 
 - Only a line you type after a permission question shows answers it, in the line
@@ -167,6 +255,8 @@ upstream `fx`.** What is and is not implemented lives in
   servers or your `~/.xfx/AGENTS.md` asks you every time, in full access too and
   whatever your rules allow. A command is not covered.
 - A deny rule about a file holds for the file tools in full access.
+- A key that a provider quotes in its refusal is masked in what `xfx ask` prints and in
+  the session log too, not only on the screen.
 - Replies, traces and logs also mask cookie headers, `--password`, MySQL's `-p`,
   netrc passwords, Vercel and Google sign-in tokens, xAI keys, and keys that were
   cut short.

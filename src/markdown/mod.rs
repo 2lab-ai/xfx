@@ -10,7 +10,8 @@
 //! [`MarkdownProcessor`] takes model text in whatever chunks it arrives and
 //! turns it into terminal bytes: ANSI styling for emphasis, headings, lists,
 //! quotes, and inline code, OSC 8 hyperlinks for links, and aligned tables.
-//! Prose streams line by line. A code block, a table, and a thematic rule are
+//! Prose is committed line by line, and [`MarkdownProcessor::unfinished`] is
+//! what the line not ended yet shows. A code block, a table, and a thematic rule are
 //! held until complete; [`MarkdownProcessor::feed`] returns them as
 //! [`Event`]s so the caller can lay them out itself, which is how upstream's
 //! streaming caller uses the presenter. [`render_code_block_payload`] and
@@ -44,6 +45,7 @@ mod unicode_display_data;
 pub use ansi::{write_horizontal_rule, Styles};
 pub use block_render::{render_code_block_payload, render_table_payload, write_table_header_cell};
 pub use display_width::{visible_width, visible_width_ignoring_ansi};
+pub(crate) use inline_render::next_bare_url;
 pub(crate) use payload::TABLE_CELL_LINE_BREAK;
 pub use payload::{
     CodeBlockCompletion, CodeBlockPayload, MarkdownCompletions, TableColumnAlign, TableCompletion,

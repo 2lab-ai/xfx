@@ -76,6 +76,7 @@
 
 use std::borrow::Cow;
 
+use super::theme::Slot;
 use super::wrap::{self, Row};
 
 /// How many bytes of zero-width units one literal row takes before it starts
@@ -96,11 +97,12 @@ const BULLET: &str = "\u{2022}";
 const RULE: &str = "\u{2502}";
 const PENDING: &str = "\u{2610}";
 const COMPLETED: &str = "\u{2713}";
-/// The completed task marker's colours: the dark and the light built-in
-/// theme's (`crate::markdown::theme`), which are upstream's two built-ins
-/// (`:1123`). Upstream also takes a custom theme's; xfx has none.
-const COMPLETED_OPENS: [&str; 2] = ["\u{1b}[38;5;252m", "\u{1b}[38;5;238m"];
-const COMPLETED_CLOSE: &str = "\u{1b}[39m";
+/// The colours of a list's marker, a quote's rail and a completed task's box,
+/// by the slots' names (`super::theme::answer`), and what closes one.
+const LIST_COLOUR: &str = Slot::ListMarker.tag();
+const QUOTE_COLOUR: &str = Slot::Quote.tag();
+const COMPLETED_OPEN: &str = Slot::TaskCompleted.tag();
+const COLOUR_CLOSE: &str = "\u{1b}[39m";
 
 /// What the rows after a line's first one begin with
 /// (`AssistantContinuation`, `:48-54`).
@@ -144,10 +146,9 @@ impl Continuation {
             } => {
                 let mut lead = " ".repeat(indent);
                 for _ in 0..depth {
-                    lead.push_str(DIM_OPEN);
-                    lead.push_str(RULE);
-                    lead.push(' ');
-                    lead.push_str(DIM_CLOSE);
+                    for part in [DIM_OPEN, QUOTE_COLOUR, RULE, " ", COLOUR_CLOSE, DIM_CLOSE] {
+                        lead.push_str(part);
+                    }
                 }
                 lead.push_str(&" ".repeat(list));
                 lead
@@ -214,17 +215,7 @@ pub(crate) fn literal(text: &str, cols: u16, gutter: u16) -> Vec<Row> {
 }
 
 /// `literal`'s rows as the text to draw: each tab written as the spaces the
-/// wrap gave it where it met it, and kept so when the reflow moves it down with
-/// its word.
-///
-/// That is what upstream draws: its wrap writes a tab into its output as the
-/// spaces to the next stop the moment it measures it
-/// (`assistant_wrap.zig:163-174@481104fd`), and `reflowAtWordBreak`
-/// (`:729-775`) moves those spaces, as they are, to the continuation row
-/// (`p5-transcript-safetab`: `aaa b<TAB>x…` at 120 columns is `aaa` over
-/// `b x…`, one space). A tab measured again where it lands would be wider than
-/// the row was measured for, and the row's last characters would be cut off
-/// by the clip.
+/// wrap gave it on the row it stands on ([`Layout::landed`]).
 #[cfg(test)]
 pub(crate) fn literal_drawn(text: &str, cols: u16, gutter: u16) -> Vec<String> {
     let (rows, tabs) = literal_layout(text, cols, gutter);
@@ -343,6 +334,15 @@ impl Breaks {
     }
 }
 
+/// A tab on its row: its byte offset, the column it stands at, and the cells
+/// from there to its stop.
+#[derive(Debug, Clone, Copy)]
+struct Tab {
+    at: usize,
+    col: usize,
+    cells: usize,
+}
+
 /// `wrapAssistantTextWithBaseGutter` (`:65-352`), in the columns the gutter
 /// leaves: upstream's `col` starts at `gutter + 1` and wraps at the screen's
 /// width, which is the same arithmetic as starting at 1 and wrapping at the
@@ -365,9 +365,7 @@ struct Layout<'a> {
     breaks: Breaks,
     has_word: bool,
     zero_run: usize,
-    /// Each tab's byte offset and the cells it moved to its stop, where it was
-    /// met ([`literal_drawn`]).
-    tabs: Vec<(usize, usize)>,
+    tabs: Vec<Tab>,
     /// Whether runs the loop would only count are counted at once
     /// ([`Self::step_over`]): always, but for the tests, which hold the wrap
     /// that counts every unit against it.
@@ -432,10 +430,13 @@ impl<'a> Layout<'a> {
             if cluster == "\t" {
                 // A tab never wraps: it moves to the next stop, the last column
                 // at most, and whatever follows it does the wrapping.
-                let next = next_tab_stop(self.gutter + self.col, self.screen);
-                let was = self.col;
-                self.col = self.col.max(next.saturating_sub(self.gutter));
-                self.tabs.push((at, self.col - was));
+                let tab = Tab {
+                    at,
+                    col: self.col,
+                    cells: self.to_stop(self.col),
+                };
+                self.col += tab.cells;
+                self.tabs.push(tab);
                 self.zero_run = 0;
                 continue;
             }
@@ -472,7 +473,7 @@ impl<'a> Layout<'a> {
                     if let Some(previous) = self.breaks.previous {
                         if previous.has_preceding_word
                             && is_final_word(text, at, self.fast)
-                            && self.fits(self.col - previous.col_end, at)
+                            && self.fits(previous, at)
                         {
                             at_break = previous;
                         }
@@ -515,7 +516,37 @@ impl<'a> Layout<'a> {
         }
         let width = self.col.saturating_sub(self.first_col);
         self.push(text.len(), width);
-        (self.rows, self.tabs)
+        let tabs = self.tabs.iter().map(|tab| (tab.at, tab.cells)).collect();
+        (self.rows, tabs)
+    }
+
+    /// The cells from `col` to the next tab stop of the screen.
+    fn to_stop(&self, col: usize) -> usize {
+        let next = next_tab_stop(self.gutter + col, self.screen);
+        next.saturating_sub(self.gutter).saturating_sub(col)
+    }
+
+    /// The row's text after `from` drawn on the next row instead, from column
+    /// `first`: the column after it, and its tabs as they stand there. Each
+    /// goes to its next stop from where it lands (fx v0.0.21,
+    /// `redrawMovedText`, `assistant_wrap.zig:1652-1694@1790ba8e6`): the
+    /// spaces it took on the row it left would put what follows it anywhere.
+    fn landed(&self, from: Break, first: usize) -> (usize, Vec<Tab>) {
+        let moved = self.tabs.partition_point(|tab| tab.at < from.end);
+        let (mut was, mut col) = (from.col_end, first);
+        let mut tabs = Vec::new();
+        for tab in &self.tabs[moved..] {
+            col += tab.col - was;
+            let landed = Tab {
+                at: tab.at,
+                col,
+                cells: self.to_stop(col),
+            };
+            was = tab.col + tab.cells;
+            col += landed.cells;
+            tabs.push(landed);
+        }
+        (col + (self.col - was), tabs)
     }
 
     /// After a whole cluster at `at..end`, `w` cells, that was not a space and
@@ -554,7 +585,7 @@ impl<'a> Layout<'a> {
         };
         if remaining_word_width(self.text, end, self.fast) == 0
             || !is_final_word(self.text, end, self.fast)
-            || !self.fits(self.col - last.col_end, end)
+            || !self.fits(last, end)
         {
             return false;
         }
@@ -562,15 +593,15 @@ impl<'a> Layout<'a> {
         self.reflow(last, next, at)
     }
 
-    /// Whether the text after a break, `suffix` cells of it, and the rest of
-    /// the word at `word` fit a continuation row (`wordBreakFits`,
-    /// `:830-842`).
-    fn fits(&self, suffix: usize, word: usize) -> bool {
+    /// Whether the text after a break and the rest of the word at `word` fit a
+    /// continuation row (`wordBreakFits`, `:830-842`).
+    fn fits(&self, after: Break, word: usize) -> bool {
         let indent = self.continuation.map_or(0, Continuation::width);
         if indent >= self.cols {
             return false;
         }
-        suffix + remaining_word_width(self.text, word, self.fast) <= self.cols - indent
+        let (col, _) = self.landed(after, indent + 1);
+        col - 1 + remaining_word_width(self.text, word, self.fast) <= self.cols
     }
 
     /// Breaks the row at `at_break` instead of where the margin is, carrying
@@ -578,15 +609,18 @@ impl<'a> Layout<'a> {
     /// text and the next `next_width` cells fit there
     /// (`reflowAtWordBreak`, `:729-775`). Says whether it did.
     fn reflow(&mut self, at_break: Break, next_width: usize, now: usize) -> bool {
-        let suffix = self.col - at_break.col_end;
         let indent = self.continuation.map_or(0, Continuation::width);
-        if indent >= self.cols || suffix + next_width > self.cols - indent {
+        if indent >= self.cols || self.landed(at_break, indent + 1).0 - 1 + next_width > self.cols {
             return false;
         }
         let first =
             first_visible_width(&self.text[at_break.end..now]).map_or(next_width, usize::from);
+        let (_, opens) = self.opening(first);
+        let (col, tabs) = self.landed(at_break, opens);
         self.wrap_to(at_break.end, at_break.col_end, at_break.end, first);
-        self.col += suffix;
+        self.col = col;
+        let kept = self.tabs.len() - tabs.len();
+        self.tabs[kept..].copy_from_slice(&tabs);
         true
     }
 
@@ -862,8 +896,11 @@ fn byte_is(bytes: &[u8], i: usize, wanted: u8) -> bool {
 
 /// Past every pacer reassertion at `i` (`skipPacerDimReassertions`).
 fn skip_reassertions(bytes: &[u8], mut i: usize) -> usize {
-    while holds(bytes, i, REASSERT) {
-        i += REASSERT.len();
+    // A marker's own colour, a slot's name, is drawn inside its dim run
+    // (`crate::markdown`'s `write_mark`).
+    let inside = [REASSERT, LIST_COLOUR, QUOTE_COLOUR, COLOUR_CLOSE];
+    while let Some(step) = inside.iter().find(|step| holds(bytes, i, step)) {
+        i += step.len();
     }
     i
 }
@@ -1089,18 +1126,18 @@ fn task_marker_width(bytes: &[u8], start: usize) -> Option<usize> {
     if holds(bytes, start, DIM_OPEN) {
         return dim_task_marker_width(bytes, start + DIM_OPEN.len());
     }
-    let open = COMPLETED_OPENS
-        .iter()
-        .find(|open| holds(bytes, start, open))?;
-    let mut i = start + open.len();
+    if !holds(bytes, start, COMPLETED_OPEN) {
+        return None;
+    }
+    let mut i = start + COMPLETED_OPEN.len();
     if !holds(bytes, i, COMPLETED) {
         return None;
     }
     i += COMPLETED.len();
-    if !holds(bytes, i, COMPLETED_CLOSE) {
+    if !holds(bytes, i, COLOUR_CLOSE) {
         return None;
     }
-    i += COMPLETED_CLOSE.len();
+    i += COLOUR_CLOSE.len();
     Some(if byte_is(bytes, i, b' ') { 2 } else { 1 })
 }
 
@@ -1365,7 +1402,7 @@ mod tests {
                 "\u{2610} alpha beta\n  gamma delta",
             ),
             (
-                "\u{1b}[38;5;252m\u{2713}\u{1b}[39m alpha beta gamma delta",
+                "\u{1b}[38;9;24m\u{2713}\u{1b}[39m alpha beta gamma delta",
                 18,
                 "\u{2713} alpha beta\n  gamma delta",
             ),
@@ -1375,7 +1412,7 @@ mod tests {
                 "12. \u{2610} alpha beta\n      gamma",
             ),
             (
-                "  \u{1b}[38;5;252m\u{2713}\u{1b}[39m abcdefghij",
+                "  \u{1b}[38;9;24m\u{2713}\u{1b}[39m abcdefghij",
                 10,
                 "  \u{2713} abcdef\n    ghij",
             ),
@@ -1481,7 +1518,7 @@ mod tests {
         );
         assert_eq!(
             rows[1].lead.map(Continuation::lead).as_deref(),
-            Some("\u{1b}[2m\u{2502} \u{1b}[22m\u{1b}[2m\u{2502} \u{1b}[22m")
+            Some("\u{1b}[2m\u{1b}[38;9;26m\u{2502} \u{1b}[39m\u{1b}[22m".repeat(2)).as_deref()
         );
     }
 
@@ -1574,7 +1611,7 @@ mod tests {
             "<https://example.com/a>\nnext",
         ] {
             let mut processor = MarkdownProcessor::with_styles(markdown::ansi::Styles::new(
-                markdown::theme::builtin(false),
+                super::super::theme::answer(),
             ));
             let mut events = processor.feed(source);
             events.extend(processor.finish());
@@ -1641,16 +1678,40 @@ mod tests {
     // -- tabs --------------------------------------------------------------
 
     #[test]
-    fn a_literal_tab_is_drawn_in_the_cells_it_was_measured_in_where_it_moves_down() {
-        // `p5-transcript-safetab`'s first line at 20 columns behind a two-cell
-        // rail: `b`'s tab is one cell where it is met (screen column 8 to 9);
-        // the next word crosses, `b` and the tab move down, and the tab is
-        // still the one space fx moved (`reflowAtWordBreak`,
-        // `assistant_wrap.zig:729-775@481104fd`), not the five it would be
-        // measured again from column 4.
+    fn a_literal_tab_goes_to_the_stop_after_where_it_lands_when_its_word_moves_down() {
+        // `p5-transcript-safetab`'s three lines at 120 columns, four of them
+        // the indent (fx v0.0.21): `b`'s tab is seven cells where it is met,
+        // and three where `b` begins the next row.
+        let line =
+            |head: &str, fill: &str, count: usize| format!("{head}\t{}Z", fill.repeat(count));
         assert_eq!(
-            literal_drawn("aaa b\t1234567890123", 18, 2),
-            ["aaa ", "b 1234567890123"]
+            literal_drawn(&line("aaa b", "x", 112), 116, 4),
+            [
+                "aaa ".to_string(),
+                format!("b   {}", "x".repeat(112)),
+                "Z".to_string()
+            ]
+        );
+        // One that would not fit with its tab at the new stop stays.
+        assert_eq!(
+            literal_drawn(&line("aaaa bbbbbb", "y", 104), 116, 4),
+            [format!("aaaa bbbbbb {}", "y".repeat(104)), "Z".to_string()]
+        );
+        assert_eq!(
+            literal_drawn(&line("aaaaaaaaaa b", "w", 104), 116, 4),
+            [
+                "aaaaaaaaaa ".to_string(),
+                format!("b   {}Z", "w".repeat(104))
+            ]
+        );
+        // Two that move together, each to its own stop.
+        assert_eq!(
+            literal_drawn("aaaa b\tc\td1234", 20, 0),
+            ["aaaa b  c       d123", "4"]
+        );
+        assert_eq!(
+            literal_drawn("aaaaaaaaaa b\tc\td1234", 24, 0),
+            ["aaaaaaaaaa ", "b       c       d1234"]
         );
         // A tab that does not move is the spaces to its stop, as before.
         assert_eq!(literal_drawn("a\tb", 78, 2), ["a     b"]);

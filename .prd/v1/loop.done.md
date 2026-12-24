@@ -92,3 +92,23 @@ The third slice of 1.0: asking in `auto`, the crash record, the open issues, tab
 
 Built on 2026-12-23 on branches from the second slice and merged one by one. A unit was
 held to its named tests, and the whole suite is the hosted run of the slice.
+
+## R7 — closed
+
+The last units of the 1.0 line. The third slice, block R6, is on `main` as `71778d0aa` (#135).
+
+### Closed rows
+
+| ID | Status | Scope | Verification Evidence | Last Measured |
+|---|---|---|---|---|
+| V1-STREAM | ✅ | The line being written is drawn with its formatting, and text is released at once | [Receipt](receipts/stream/README.md): from a delta to its frame 12 ms at the median where it was 1,649, 168 of 218 pairs where it was 106, none lost. Not taken: a paragraph of more than 16 KiB without a line break shows its first 16 KiB until it ends; the drain at the end of a session has a test of its own in `event_loop`. | 2026-12-23 |
+| V1-CALLS | ✅ | Each request to a model is one line on Ctrl+O, with its model, time, tokens and end, live and resumed | [Receipt](receipts/calls/README.md): 196 of 355 pairs where it was 166, none lost; 72 more differ only in the size of each product's own prompt. An older build read and resumed a log with the new field. Review: a provider's words lose xfx's own token before anything is written; a kill during the wait before a retry loses the line of that failed try. The cost of a key on a very long page goes to V1-LONGTURN. | 2026-12-23 |
+| V1-FORK | ✅ | `/fork` starts after the last finished turn, a session open elsewhere can be forked, and a session is titled on llmux too | [Receipt](receipts/fork/README.md): 104 of 165 pairs where it was 56, none lost. A fork of a 108 MB log holds 32 MB where it held 300. Two reviews: a rule taken back while a long log is copied was still in the fork, and now is not (test red without it); a model's title loses every control. Kept: a fork whose name could not be made durable is reported and left, as fx leaves it. A prompt sent before the runtime was ready got no title, and gets one now. | 2026-12-23 |
+| V1-THEME | ✅ | `/theme` with the shipped themes, a person's own files and a live preview that Escape takes back | [Receipt](receipts/theme/README.md): 191 of 357 pairs where it was 59, none lost, `theme` 9 of 9. Security review: a theme could draw a command in the colour of its background, and every word now has a contrast of 3 to 1 or is black or white; an exit resets only the colour a theme set. The whole suite on the merged tree: 6,796 passed, 0 failed. | 2026-12-23 |
+| V1-SLASH | ✅ | The commands stand in fx v0.0.21's order with its words, and each has a help entry | [Receipt](receipts/slash/README.md): 406 of 734 pairs where it was 317, the four lost explained. A speed change under `XFX_MODEL` writes no other setting. Left out: `Message background`, `Rex session names`, the sound's `max` ([scope](../09-v1-scope.md)). Review: `/alias` with words goes to the model as in fx; the command never did anything in xfx. The whole suite on the merged tree: 6,806 passed, 0 failed. | 2026-12-23 |
+| V1-LONGTURN | ✅ | Typing stays quick in a long turn, and a window that changes size shows the document laid out for it | [Receipt](receipts/longturn/README.md): with 500 finished rows a key is on the screen in 0.2 to 0.3 ms, 2.9 ms at the 95th percentile. Up to eleven lines of an answer were lost for good when a window was made shorter and taller; none in 105 tries now. 46 of 80 pairs where it was 20. Review: a late answer of the terminal was taken for a later question, fixed. The whole suite on the merged tree: 6,826 passed, 0 failed. | 2026-12-24 |
+
+### Round section
+
+Built on 2026-12-23 and later, each on a branch of its own from the slice before it, reviewed
+and merged one by one.

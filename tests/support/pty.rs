@@ -191,9 +191,27 @@ pub struct Pty {
     answers: bool,
 }
 
-/// The launch's question, and the answer of a terminal nothing is on.
+/// The question where the cursor is, asked at launch and after a change of size.
 const CURSOR_QUERY: &[u8] = b"\x1b[6n";
-const CURSOR_ON_THE_FIRST_ROW: &[u8] = b"\x1b[1;1R";
+
+/// Where the cursor is on a terminal that was given `output`: where it was last
+/// put, which is where a frame leaves it, or on the first row of one with
+/// nothing on it. As the terminal of a window that changed size without moving
+/// a row says it.
+fn cursor_after(output: &[u8]) -> Vec<u8> {
+    let placed = output
+        .split(|byte| *byte == 0x1b)
+        .rev()
+        .filter_map(|sequence| {
+            let end = sequence.iter().position(|byte| *byte == b'H')?;
+            let place = sequence[..end].strip_prefix(b"[")?;
+            let digits = |byte: &u8| byte.is_ascii_digit() || *byte == b';';
+            (place.contains(&b';') && place.iter().all(digits)).then_some(place)
+        })
+        .next()
+        .unwrap_or(b"1;1");
+    [b"\x1b[", placed, b"R"].concat()
+}
 
 impl Pty {
     /// A terminal that does not say where its cursor is, for a case that
@@ -448,9 +466,10 @@ impl Session {
                             .windows(CURSOR_QUERY.len())
                             .position(|window| window == CURSOR_QUERY)
                         {
+                            let answer = cursor_after(&output[..*from + at]);
                             *from += at + CURSOR_QUERY.len();
-                            // Seven bytes into a queue a launch leaves empty.
-                            let _ = (&*thread_master).write(CURSOR_ON_THE_FIRST_ROW);
+                            // A few bytes into a queue that is all but empty.
+                            let _ = (&*thread_master).write(&answer);
                         }
                     }
                     Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
@@ -568,6 +587,19 @@ impl Session {
         })
     }
 
+    /// Waits for `needle`, the TUI's answer, and then for the turn that wrote
+    /// it to end on the screen. An answer shows while it is being written, and
+    /// a key typed under a turn that still runs is another key: a prompt is
+    /// a steer, and Ctrl-D leaves nothing.
+    pub fn wait_for_answer(&self, needle: &str) -> String {
+        self.wait_until(&format!("{needle:?} and the end of its turn"), |text| {
+            text.contains(needle)
+                && text
+                    .rsplit_once("\u{1b}]7501;state=")
+                    .is_some_and(|(_, last)| !last.starts_with("working"))
+        })
+    }
+
     /// Waits until `needle` has been received `count` times.
     pub fn wait_for_count(&self, needle: &str, count: usize) -> String {
         self.wait_until(&format!("{count} x {needle:?} on the terminal"), |text| {
@@ -588,6 +620,18 @@ impl Session {
             );
             thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    /// Leaves with Ctrl-D once no turn runs, under which that key does nothing:
+    /// an answer is on the screen before its turn has ended.
+    pub fn leave(&mut self) -> ExitStatus {
+        self.wait_until("the turn to end", |text| {
+            !text
+                .rsplit_once("\u{1b}]7501;state=")
+                .is_some_and(|(_, last)| last.starts_with("working"))
+        });
+        self.type_bytes(&[0x04]);
+        self.wait_exit()
     }
 
     /// Waits for the process to exit and returns its status.

@@ -213,7 +213,8 @@ band that came back.
   `OSC` is a finding**, `OSC 52` first among them -- a band that started writing
   the user's clipboard would otherwise be an escape sequence nobody looked at
 * `XTWINOPS` `CSI 22 ; 0 t` / `CSI 23 ; 0 t`, the title stack xfx pushes at
-  entry and pops on every restore path
+  entry and pops on every restore path, and `CSI 18 t`, the question of how large
+  the screen is that a resize asks (`src/tui/resized.rs`)
 * `CR`, `LF` with a scroll at the bottom margin, and `BEL` -- counted in
   `bells` and moving nothing, `/sound`'s bell (`check.rs`'s `Intent::Bell`)
 * whether a synchronized update is open (`synchronized`): `check.rs` refuses a
@@ -285,8 +286,9 @@ LINK_SCHEMES = ("http", "https", "file", "mailto")
 MAX_URI_BYTES = 2083
 
 # The window operations xfx is allowed to write: push and pop of the title
-# stack, so a session gives the terminal's title back the way it found it.
-KNOWN_WINDOW_OPS = {"22;0", "23;0"}
+# stack, so a session gives the terminal's title back the way it found it, and
+# the question of how large the screen is, which a resize asks.
+KNOWN_WINDOW_OPS = {"22;0", "23;0", "18"}
 
 # The keyboard-protocol sequences of `src/tui/term.rs:56-113`, spelled out:
 # `>4;2m`/`>4;0m` are modifyOtherKeys on and off, `>1u` pushes the kitty
@@ -628,7 +630,7 @@ class Grid:
             if params != "6":
                 self.unknown.append(match.group(0))
         elif final == "t":
-            # `XTWINOPS`. Only the title stack, and it changes no cell.
+            # `XTWINOPS`. The title stack and one question; no cell changes.
             if params not in KNOWN_WINDOW_OPS:
                 self.unknown.append(match.group(0))
         else:
@@ -1477,10 +1479,11 @@ def an_sgr_with_one_foreign_group_is_a_finding_that_moves_no_pen():
 
 
 def the_title_stack_is_accepted_and_other_window_operations_are_not():
-    grid = fed("".join(TITLE_STACK))
-    require(not grid.unknown, "the title stack was rejected: %r" % (grid.unknown,))
-    grid = fed("\x1b[18t")
-    require(grid.unknown, "an undeclared window operation passed the oracle unremarked")
+    grid = fed("".join(TITLE_STACK) + "\x1b[18t")
+    require(not grid.unknown, "a declared window operation was rejected: %r" % (grid.unknown,))
+    for sequence in ("\x1b[8;24;80t", "\x1b[14t"):
+        grid = fed(sequence)
+        require(grid.unknown, "%r passed the oracle unremarked" % sequence)
 
 
 def a_control_byte_on_the_screen_is_still_a_finding():
@@ -1748,10 +1751,8 @@ from socketserver import TCPServer
 # than hanging the whole run.
 HANG_TIMEOUT = 90.0
 
-# What a session-title request's instructions begin with (`src/tui/titles.rs`,
-# upstream's `instructions_text`, `vercel-labs/fx@c1db9191
-# src/core/session/session_title_generation.zig:23`).
-TITLE_INSTRUCTIONS = "Generate a short title for a conversation"
+# What a session-title request's instructions begin with (`src/tui/titles.rs`).
+TITLE_INSTRUCTIONS = "Generate a short title for "
 
 
 def text_delta(stream_id, delta):
@@ -2356,6 +2357,9 @@ class Llmux:
     def _answer(self, handler):
         length = int(handler.headers.get("content-length", "0"))
         body = handler.rfile.read(length).decode("utf-8", "replace")
+        if handler.command == "POST" and TITLE_INSTRUCTIONS in body:
+            # Kept apart from the script and the record, as the Gateway's are.
+            return self._stream(handler, anthropic_answer())
         record = {
             "method": handler.command,
             "path": handler.path,
@@ -3588,6 +3592,20 @@ class Trial:
             timeout=timeout,
         )
 
+    def wait_for_answer(self, needle):
+        """`needle`, the answer, and then the end of the turn that wrote it.
+
+        An answer shows while it is being written, and a key typed under a turn
+        that still runs is another key: a prompt is a steer, and Ctrl-D leaves
+        nothing.
+        """
+        self.wait_for(needle)
+        return self.wait_until(
+            "the turn that said %r to be over" % needle,
+            lambda text: not text.rpartition("\x1b]7501;state=")[2].startswith("working")
+            and wire_ends_on_a_frame(self),
+        )
+
     def wait_until(self, what, ready, timeout=pty.WAIT):
         return self.session.wait_until(what, ready, timeout=timeout)
 
@@ -3717,7 +3735,7 @@ def discriminate(run, trial, fixture, marker, label="discriminator", prompt=None
     and a screen can be blank.
     """
     trial.send((prompt or ("say " + run.nonce)) + "\r")
-    trial.wait_for(marker)
+    trial.wait_for_answer(marker)
     sent = fixture.bodies()
     run.require(
         any(run.nonce in body for body in sent),
@@ -4480,12 +4498,9 @@ def scenario_3b(run):
     # `run.marker`; what this needle has to prove is that the screen showed
     # *this scenario's own* text rather than something any fixture would emit.)
     #
-    # In paragraphs, each ended by a blank line, because the answer is shown a
-    # line at a time once the presenter has seen what follows it (`3efe232`: a
-    # prose line waits for the next one, which may make it a setext heading).
-    # One unbroken run of chunks into a stream that never closes would never
-    # show a single row -- the marker included -- so the backlog is ten chunks
-    # to a paragraph and the marker is a paragraph of its own.
+    # In paragraphs, each ended by a blank line, because the document is given
+    # a line once it has its end: the backlog is ten chunks to a paragraph and
+    # the marker is a paragraph of its own.
     deltas = [fixtures.text_delta("d", marker + "\n\n")]
     deltas.extend(
         fixtures.text_delta("d", "chunk-%d" % n + ("\n\n" if n % 10 == 9 else " "))
@@ -4503,7 +4518,7 @@ def scenario_3b(run):
     )
     # Asked of the **document** -- the screen and the scrollback above it --
     # and not of the screen alone. How much of the backlog one frame carries
-    # is the pacer's elapsed time times its rate (`src/tui/pacer.rs`), and this
+    # is what arrived since the last (`src/tui/pacer.rs`), and this
     # fault sleeps every tick: the first frame with chunks in it has carried
     # forty of them (the marker and `chunk-0` still on the screen) and eighty
     # (twenty-four rows, so the same synchronized update scrolled both into the
@@ -5011,7 +5026,7 @@ def recovered_discriminate(run, trial, fixture, marker, after, label, prompt=Non
     screen not blank -- is unchanged.
     """
     trial.send((prompt or ("say " + run.nonce)) + "\r")
-    trial.wait_for(marker)
+    trial.wait_for_answer(marker)
     sent = fixture.bodies()
     run.require(
         any(run.nonce in body for body in sent),
@@ -5371,7 +5386,7 @@ def scenario_3e(run):
         lambda _t: bytes(control.session.captured).find(FRAME_END_BYTES, asked) >= 0,
     )
     control.send(b"1")
-    control.wait_for(marker)
+    control.wait_for_answer(marker)
     run.require(
         any(run.nonce in body for body in control_fixture.bodies()),
         "control: the nonce this run minted is in the request xfx sent",
@@ -5497,7 +5512,7 @@ def scenario_3e(run):
 
     # -- still answerable, and the session goes on --------------------------
     trial.send(b"1")
-    trial.wait_for(marker)
+    trial.wait_for_answer(marker)
     run.require(ALTERNATE_LEAVE in trial.text(), "recovery: the answer gave the plane back")
     run.require(read(trial.notes) == after + "\n", "recovery: `1` let the edit through")
     trial.wait_until(
@@ -5860,6 +5875,7 @@ def scenario_3g(run):
         "(gone %.2fs after the second Escape, deadline %.1fs)" % (lived, IGNORED_STOP_DEADLINE),
     )
     trial.send("next " + run.nonce + "\r")
+    trial.wait_for_answer(marker)
     grid = on_the_grid(trial, marker, "the answer after the stopped command")
     grid = trial.grid("after-the-stop")
     bodies = fixture.bodies()
@@ -6275,7 +6291,7 @@ def scenario_7(run):
     )
 
     trial.send(b"\x0d")
-    trial.wait_for(marker)
+    trial.wait_for_answer(marker)
     run.require(fixture.request_count() == 1, "one paste became exactly one prompt")
     # The **last** user message: a request carries the conversation's history,
     # so a comparison against the whole of it would be a claim about the
@@ -6307,7 +6323,7 @@ def scenario_7(run):
     )
     run.require("y" * 900 not in trial.text(), "1800 codepoints were not painted into the band")
     trial.send(b"\x0d")
-    trial.wait_for(big)
+    trial.wait_for_answer(big)
     sent = user_messages(fixture.requests()[1])[-1]
     run.require(sent == block, "the collapsed block expanded verbatim on submit")
     run.require("Pasted text #1" not in sent, "the summary was not sent instead of the text")
@@ -6347,7 +6363,7 @@ def scenario_7(run):
         grid.text().count(PASTE_IGNORED) == 1, "the ignored input is said once, in fx's words"
     )
     trial.send(b"\x0d")
-    trial.wait_for(suffix)
+    trial.wait_for_answer(suffix)
     run.require(
         fixture.request_count() == asked + 1
         and user_messages(fixture.requests()[asked])[-1] == draft + " clipboard words",
@@ -6360,11 +6376,11 @@ def scenario_7(run):
     fixture.stop()
 
 
-# What input behind a paste's end marker leaves in the document
-# (`src/tui/shell.rs`'s `PASTE_SUFFIX` under `input`, as a warning notice;
+# What input behind a paste's end marker leaves in the status line
+# (`src/tui/shell.rs`'s `PASTE_SUFFIX`, for eight seconds;
 # `tests/tui.rs`'s `a_paste_whose_end_marker_shares_a_read_with_enter_is_kept_and_submits_nothing`
 # reads the same row), spelled out as every needle here is.
-PASTE_IGNORED = "! input: Input that arrived right after the paste was ignored."
+PASTE_IGNORED = "Input that arrived right after the paste was ignored."
 
 
 # ---------------------------------------------------------------------------
@@ -6373,34 +6389,33 @@ PASTE_IGNORED = "! input: Input that arrived right after the paste was ignored."
 
 
 def scenario_8(run):
-    """A stream is released over frames, arrives whole, leaks no attribute, and
-    stops on two Escapes as it does on a Ctrl-C."""
+    """A line shows while it is being written, arrives whole, leaks no
+    attribute, and stops on two Escapes as it does on a Ctrl-C."""
     head, tail = run.marker("head"), run.marker("tail")
-    # One delta, held open, with the same three hundred characters between the
-    # head and the tail -- **in paragraphs**, each ended by a blank line. The
-    # answer is shown a line at a time once the presenter has seen what
-    # follows it (`3efe232`: a prose line waits for the next one, which may
-    # make it a setext heading), so one unbroken paragraph into a stream that
-    # never closes would show nothing at all; paragraphs are what let the
-    # pacer release the head while the tail is still inside the product.
-    body = head + "\n\n" + "".join(("xx " * 10).rstrip() + "\n\n" for _ in range(10)) + tail + "\n\n"
+    # One delta, held open **inside a line**: ten paragraphs, and then a line
+    # with no break behind it and a bold run nothing closes. What is asked is
+    # that the reader has it all the same -- the text, in bold, and not the mark.
+    body = head + "\n\n" + "".join(("xx " * 10).rstrip() + "\n\n" for _ in range(10))
+    body += tail + " and **half of a li"
     fixture = start_fixture(run, [fixtures.hang(fixtures.text_delta("a", body))])
     trial = run.trial("streaming", gateway=fixture).settled()
 
     trial.send("stream " + run.nonce + "\r")
     trial.wait_for(head)
-    run.require(
-        tail not in trial.text(),
-        "the head of one delta was on the screen while its tail was not: the answer "
-        "was released rather than dumped",
-    )
     trial.wait_for(tail)
     run.require(
         any(run.nonce in captured for captured in fixture.bodies()),
         "the nonce this run minted is in the request xfx sent",
     )
+    trial.wait_until(
+        "the line that has not ended, on one row",
+        lambda _t: any(
+            trial.peek().row_text(row).strip() == tail + " and half of a li"
+            for row in range(trial.rows)
+        ),
+    )
     # Settled rather than snapshotted: the count below is a claim about the
-    # screen the user is left looking at.
+    # screen the user is left looking at. The stop keeps the line as it was.
     trial.send(b"\x03")
     stopped_on_the_grid(trial, "the first Ctrl-C to stop the stream")
     trial.send(b"\x03")
@@ -6541,6 +6556,7 @@ def scenario_8(run):
         "the nonce this run minted is in the request the Escapes stopped",
     )
     escaped.send("after " + run.nonce + "\r")
+    escaped.wait_for_answer(after_escape)
     on_the_grid(escaped, after_escape, "the next prompt's answer after the cancel")
     run.require(
         escape_fixture.request_count() == 2
@@ -6803,7 +6819,7 @@ def scenario_9(run):
         "up %.1fs, %r after it" % (before, waited, after),
     )
     answered.set()
-    frozen.wait_for(marker)
+    frozen.wait_for_answer(marker)
     run.require(
         any(run.nonce in body for body in fixture.bodies()),
         "the nonce reached the provider in the request xfx sent",
@@ -6874,7 +6890,7 @@ def scenario_10(run):
     )
     run.require(not grid.unknown, "xfx emitted only the sequences it declares: %r" % grid.unknown)
     yes.send(b"1")
-    yes.wait_for(marker)
+    yes.wait_for_answer(marker)
     run.require(read(yes.notes) == "beta\n", "`1` let the edit through")
     run.require(
         any(run.nonce in body for body in fixture.bodies()),
@@ -6898,7 +6914,7 @@ def scenario_10(run):
     # `2`: yes, and stop asking for this file.
     fixture, always = ask("answer-always")
     always.send(b"2")
-    always.wait_for(marker)
+    always.wait_for_answer(marker)
     run.require(read(always.notes) == "beta\n", "`2` let the edit through as well")
     always.send(b"\x04")
     always.session.wait_exit()
@@ -6907,7 +6923,7 @@ def scenario_10(run):
     # `3`: no.
     fixture, no = ask("answer-no")
     no.send(b"3")
-    no.wait_for(marker)
+    no.wait_for_answer(marker)
     run.require(read(no.notes) == "alpha\n", "`3` left the file alone")
     grid = no.grid("refused")
     run.require(
@@ -6931,7 +6947,7 @@ def scenario_10(run):
     arrows.wait_until("the marker to move to the third choice", lambda _t: caret_on(arrows, DONT_APPLY))
     arrows.grid("caret")
     arrows.send(b"\r")
-    arrows.wait_for(marker)
+    arrows.wait_for_answer(marker)
     run.require(read(arrows.notes) == "alpha\n", "the arrows chose, and Enter took the choice")
     arrows.send(b"\x04")
     arrows.session.wait_exit()
@@ -6970,7 +6986,7 @@ def scenario_10(run):
     # running answer.
     fixture, cancelled = ask("answer-ctrl-c")
     cancelled.send(b"\x03")
-    cancelled.wait_for(marker)
+    cancelled.wait_for_answer(marker)
     run.require(read(cancelled.notes) == "alpha\n", "Ctrl-C refused the call")
     grid = cancelled.grid("refused-by-ctrl-c")
     run.require(
@@ -7084,7 +7100,7 @@ def scenario_10b(run):
     run.require(read(trial.notes) == "alpha\n", "the edit ran before it was approved")
 
     trial.send(b"1")
-    trial.wait_for(marker)
+    trial.wait_for_answer(marker)
     run.require(
         read(trial.notes) == "beta\n",
         "the answer reached the runtime past the prompt the session had sent it",
@@ -7127,10 +7143,7 @@ def scenario_10b(run):
     fixture.stop()
 
     # A prompt typed over a streaming answer steers it at once: no refusal,
-    # nothing queued, and the answer is cut where it stood. A paragraph ended by
-    # a blank line, so the presenter writes it while the stream is still held
-    # open (`3efe232`: a prose line is shown once the presenter has seen what
-    # follows it).
+    # nothing queued, and the answer is cut where it stood.
     steered_marker = run.marker("steered")
     running = start_fixture(
         run,
@@ -7145,6 +7158,7 @@ def scenario_10b(run):
     over.send(first + "\r")
     over.wait_for("FIRST-TURN-RUNNING")
     over.send("second\r")
+    over.wait_for_answer(steered_marker)
     grid = on_the_grid(over, steered_marker, "the steered turn's own answer")
     grid = over.grid("steered")
     run.require(
@@ -7189,9 +7203,7 @@ QUEUE_REJECTED = "one prompt is already queued"
 def scenario_11(run):
     """`0x03` is a keystroke here, and no signal is delivered by it."""
     marker = run.marker("interrupt")
-    # Ended by a blank line, so the presenter writes it while the stream is
-    # still held open (`3efe232`: a prose line is shown once the presenter has
-    # seen what follows it) and the turn is still running when Ctrl-C lands.
+    # Held open, so the turn is still running when Ctrl-C lands.
     fixture = start_fixture(run, [fixtures.hang(fixtures.text_delta("a", marker + "\n\n"))])
     trial = run.trial("ctrl-c", gateway=fixture).settled()
 
@@ -7643,9 +7655,9 @@ def scenario_14(run):
     discriminate(run, trial, fixture, marker)
 
     # The turn is over and the band says the same thing it will go on saying.
-    # Waited for rather than assumed: the pacer releases the answer against a
-    # clock, so a session measured while it is still releasing text is a session
-    # that has something to write.
+    # Waited for rather than assumed: the answer goes out a frame at a time, so
+    # a session measured while it still holds text is a session that has
+    # something to write.
     deadline = time.time() + pty.WAIT
     settled = len(trial.session.captured)
     quiet_since = time.time()
@@ -7698,61 +7710,46 @@ def scenario_14(run):
 # ---------------------------------------------------------------------------
 
 
-def rows_a_gesture_wrote_on(written):
-    """Every terminal row a captured run of bytes placed the cursor on.
-
-    **Every column, not only the first**, and that is the whole of what makes
-    this an instrument rather than a decoration. The band places its own rows at
-    column 1, but a frame is a *difference*: `src/tui/grid.rs` emits its `CUP`
-    at the **first changed column** of a row, and a frame ends by putting the
-    caret wherever the composer's text ends. So a detector matching only `;1H`
-    would report "xfx wrote nothing above the band" for a session that had
-    rewritten a row of the user's transcript from its second cell onwards --
-    which is precisely the claim scenario 15 exists to make, and a detector that
-    cannot fail is not evidence.
-    """
-    return [int(row) for row in re.findall(r"\x1b\[(\d+);\d+H", written)]
-
-
 def scenario_15(run):
-    """A screen that changed size gets the whole band back, where it now goes.
+    """A screen that changed size shows the document laid out for it, once.
 
-    Item 12, end to end on a real terminal. The claim has two halves and the
-    second is what bounds the work: **the band and the composer reflow to the
-    screen that now exists, and the terminal's own document is left alone.**
-    Everything above the divider was written into the terminal's document once
-    and is in its native scrollback now, where the terminal re-wrapped it by
-    rules xfx does not model -- so this scenario does not require xfx to
-    repaint one, and would be wrong to.
+    What scrolled off is the terminal's and stays as it is. What the screen
+    shows is written again at the new width (`src/tui/resized.rs`), and the band
+    floats under it as it did before: no row laid out for the old width stays,
+    no row is there twice, none is lost, and the scrollback is not erased, for
+    what the shell printed before xfx is in it.
     """
     before_marker = run.marker("before")
     wide_marker = run.marker("wide")
-    # The second answer is one unbroken token longer than the old screen was
-    # wide: on a 120-column terminal it is one document row, and a transcript
-    # still wrapping to the 80 it launched on would put it on two.
+    # The first answer is two rows of eighty columns and one of a hundred and
+    # twenty, so the row it must become is not one the old screen had.
+    before_answer = before_marker + " word" * 12 + " its-last-word"
+    # The second is one unbroken token longer than the old screen was wide: a
+    # transcript still wrapping to the 80 it launched on would put it on two.
     wide_answer = wide_marker + "y" * 80
     fixture = start_fixture(
         run,
-        [fixtures.content_only(before_marker), fixtures.content_only(wide_answer)],
+        [fixtures.content_only(before_answer), fixtures.content_only(wide_answer)],
     )
     trial = run.trial("reflow", gateway=fixture).settled()
     from_a_known_composer(run, trial, "reflow")
-
-    # The instrument, falsified before it is trusted. A `CUP` above the band at
-    # a column other than the first is exactly what a cell diff emits, so a
-    # detector that missed one would pass this scenario for a session that had
-    # rewritten the user's transcript. Synthetic and non-vacuous: the row at
-    # column 2 must be seen, and the row at column 1 must still be.
-    run.require(
-        rows_a_gesture_wrote_on("\x1b[7;2Hx\x1b[9;1Hy") == [7, 9],
-        "the above-band detector sees a CUP at a column other than the first: %r"
-        % rows_a_gesture_wrote_on("\x1b[7;2Hx\x1b[9;1Hy"),
-    )
 
     # An answer in the terminal's own document, and the discriminator every
     # scenario owes: the nonce in the request, the fixture's marker on the
     # screen, and only sequences xfx declares.
     discriminate(run, trial, fixture, before_marker, label="before-resize")
+
+    def document(grid):
+        """The rows over the band that hold something, from the top."""
+        band = find_band(grid)
+        rows = range(band.top if band is not None else grid.rows)
+        return [grid.row_text(row).strip() for row in rows if grid.row_text(row).strip()]
+
+    def gap(grid):
+        """How many blank rows are between the document and the composer."""
+        band = find_band(grid)
+        rows = range(band.composer[0])
+        return band.composer[0] - 1 - max(row for row in rows if grid.row_text(row).strip())
 
     # A draft that wraps at eighty and does not at a hundred and twenty: the
     # composer's height is a function of the width, so a band re-solved without
@@ -7764,15 +7761,6 @@ def scenario_15(run):
         lambda _t: composer_text(trial.peek()) == draft,
     )
     narrow = trial.grid("before-resize-band")
-    # **Restated for the floating band** (`fcc8e44`): this used to pin the
-    # narrow band to rows 21-24 (a rule, two composer rows, the hint) and the
-    # wide one to rows 28-30 under a rule on row 28. The band now floats under
-    # the document until the screen fills, and a resize pins it to the bottom
-    # (where a terminal reflowed its rows is unknowable), so the narrow band is
-    # read where it floats -- two composer rows, the blank rule row and the
-    # hint right under them -- and the wide one must be **at the bottom** of
-    # the taller screen: one composer row on row 28, the blank rule row 29, the
-    # hint on row 30.
     narrow_band = find_band(narrow)
     run.require(
         narrow_band is not None
@@ -7783,66 +7771,68 @@ def scenario_15(run):
         "the draft is on two composer rows to begin with, over the blank rule row and the "
         "hint: %r" % (narrow_band,),
     )
-    old_top = narrow_band.top if narrow_band is not None else 0
+    run.require(
+        before_answer not in document(narrow)
+        and any(row.endswith("its-last-word") for row in document(narrow)),
+        "the first answer is on two rows of the narrow screen: %r" % document(narrow),
+    )
 
     # Where the wire stands before the resize, so what is scanned below is this
     # gesture's bytes and nothing else.
     wire = len(trial.session.captured)
     trial.resize(30, 120)
 
-    def pinned(grid):
+    def reflowed(grid):
         band = find_band(grid)
         return (
             band is not None
-            and band.hint == grid.rows - 1
-            and band.divider == grid.rows - 2
-            and band.composer == [grid.rows - 3]
+            and len(band.composer) == 1
+            and band.divider == band.composer[0] + 1
+            and band.hint == band.divider + 1
+            and before_answer in document(grid)
         )
 
     trial.wait_until(
-        "the band pinned to the foot of the taller screen",
-        lambda _t: pinned(trial.peek()) and composer_text(trial.peek()) == draft,
+        "the document and the band laid out for the wider screen",
+        lambda _t: reflowed(trial.peek()) and composer_text(trial.peek()) == draft,
     )
     wide = trial.grid("after-resize-band")
     wide_band = find_band(wide)
     run.require(
-        pinned(wide),
-        "the band is pinned to the bottom of the new screen -- composer row 28, the blank "
-        "rule row 29, the hint row 30: %r" % (wide_band,),
+        reflowed(wide) and gap(wide) == gap(narrow),
+        "the band floats under the document as it did, on one composer row, the blank rule "
+        "row and the hint: %r" % (wide_band,),
     )
     run.require(
-        composer_text(wide) == draft and composer_first_row(wide) == 27,
+        composer_text(wide) == draft,
         "the draft is back on one composer row and it is still the whole draft: %r"
         % composer_text(wide),
     )
     run.require(
         hint_text(wide) == HINT_AUTO,
-        "the hint row on the last row of the new screen says what a turn runs with: %r"
-        % hint_text(wide),
+        "the hint row says what a turn runs with: %r" % hint_text(wide),
     )
-    # **No stale rows.** The rows the band owned on the old screen are not the
-    # band's now, and nothing in this phase repaints a document row -- so a band
-    # that merely drew itself somewhere else would leave a second composer and
-    # a second hint row on the screen for the rest of the session.
-    stale = [
-        row + 1
-        for row in range(old_top, (narrow_band.hint + 1) if narrow_band is not None else 0)
-        if wide_band is not None and row < wide_band.top and wide.row_text(row).strip() != ""
-    ]
-    run.require(not stale, "the band the resize left behind is gone from rows %r" % stale)
-    # **And nothing above them was touched.** The committed transcript is the
-    # terminal's own document and its own scrollback; the terminal re-wrapped it
-    # when it changed size, by rules xfx does not model, so a session that
-    # repainted one of those rows would be overwriting text it cannot describe.
-    # The rows this gesture is allowed to write are the band's own -- from the
-    # top row the band had on the old screen downwards.
-    written = bytes(trial.session.captured)[wire:].decode("utf-8", "replace")
-    above = sorted({row for row in rows_a_gesture_wrote_on(written) if row < old_top + 1})
+    # **Each row once.** The narrow screen's rows, with the answer's two joined,
+    # are the wide one's: nothing lost, doubled, out of order or left over.
+    expected = []
+    for row in document(narrow):
+        if expected and expected[-1].startswith(before_marker) and before_answer.endswith(row):
+            expected[-1] += " " + row
+        else:
+            expected.append(row)
     run.require(
-        old_top > 0 and not above,
-        "the resize wrote on the terminal's own document (above row %d), at row(s) %r"
-        % (old_top + 1, above),
+        document(wide) == expected,
+        "the document is on the wider screen once and in order: %r, not %r"
+        % (document(wide), expected),
     )
+    below = [
+        row + 1
+        for row in range(wide_band.hint + 1, wide.rows)
+        if wide.row_text(row).strip()
+    ]
+    run.require(not below, "the band the resize left behind is gone from rows %r" % below)
+    written = bytes(trial.session.captured)[wire:].decode("utf-8", "replace")
+    run.require("\x1b[3J" not in written, "the resize left the scrollback alone")
     run.require(
         not wide.unknown, "xfx emitted only the sequences it declares: %r" % wide.unknown
     )
@@ -7851,9 +7841,10 @@ def scenario_15(run):
     # painting, it is still reading its keyboard and still running turns.
     trial.send(b"\x15")
     trial.send("say " + run.nonce + " again\r")
-    # Waited for on the **whole** answer rather than on its first cells: the
-    # pacer releases text against a clock, so a grid snapshotted at the marker
-    # is a screen with a third of the line on it.
+    # Waited for on the **whole** answer rather than on its first cells: a line
+    # shows while it is still arriving, so a grid snapshotted at the marker may
+    # be a screen with a third of the line on it.
+    trial.wait_for_answer(wide_marker)
     trial.wait_until(
         "the whole of the second answer on one row of the new screen",
         lambda _t: any(
@@ -8244,10 +8235,9 @@ def scenario_16(run):
     it, and keeps it closed while the same word grows), and that a completed
     command **runs once** rather than being sent to a model.
 
-    `/setup` is what supplies the alias: it is a real registry alias for
-    `/provider` rather than a fixture, so the ranking asserted here is the
-    ranking the product has. (It was `/exit` for `/e` until fx v0.0.16's
-    `/effort` took that prefix; see the alias block below.)
+    `/exit` is what supplies the alias: it is a real registry alias for `/quit`
+    rather than a fixture, so the ranking asserted here is the ranking the
+    product has.
 
     **Restated for fx's popup** (`.prd/tui-phase4/receipts/wu-b`). The menu used
     to list every command at once, marked with `> `, and a completed `/model`
@@ -8388,7 +8378,7 @@ def scenario_16(run):
 
     # --- an exact prefix narrows it to one ---------------------------------
     trial.send(b"\x15")
-    trial.send("/he")
+    trial.send("/hel")
     trial.wait_until(
         "the menu to narrow to the command the draft names",
         lambda _t: offered(trial.peek()) == ["/help"],
@@ -8402,49 +8392,37 @@ def scenario_16(run):
 
     # --- a name, an alias, and then what is inside a name ------------------
     #
-    # `/se` begins `/settings`, and `/provider` is on this list for one reason:
-    # its `/setup` alias -- shown under its own name, as upstream's popup shows
-    # an alias that matched (`receipts/wu-b`, `filter-ex`). So the prefix tier
-    # has a name and an alias in it, and under them `/reset`, with an `se` in
-    # the middle, and `/statusline`, with an `s` and an `e` in that order.
-    #
-    # **Restated for fx v0.0.16** (EF1g). This used to type `/e`, whose only
-    # prefix was the `/exit` alias. `/effort` (`commands.zig:459@481104fd`) is a
-    # name with that prefix and comes first in the registry, so `/e` opens on
-    # `/effort` and no longer pins an alias above the substrings.
-    #
-    # **Restated for fx v0.0.20** (`ranked_matches`). v0.0.16 kept one prefix
-    # tier in the registry's order, `/setup` before `/settings`; inside a tier
-    # a command's own name now comes before another's alias, and a name that has
-    # the letters in order but apart is a tier of its own, the last. fx itself
-    # shows `/settings`, `/reset`, `/statusline` in that order, with commands of
-    # its own among them and no `/setup`.
+    # `/e` begins `/effort`, and `/quit` is on this list for one reason: its
+    # `/exit` alias -- shown under its own name, as upstream's popup shows an
+    # alias that matched (`receipts/wu-b`, `filter-ex`). So the prefix tier has
+    # a name and an alias in it, the name first, and under them every name with
+    # an `e` further in (`ranked_matches`).
     trial.send(b"\x15")
-    trial.send("/se")
-    expected = ranked_completions(registry, "/se")
+    trial.send("/e")
+    expected = ranked_completions(registry, "/e")
     trial.wait_until(
         "the menu to rank the alias above what is only inside a name",
-        lambda _t: composer_text(trial.peek()) == "/se"
-        and sorted(offered(trial.peek())) == sorted(expected),
+        lambda _t: composer_text(trial.peek()) == "/e"
+        and menu_header(trial.peek()) == (shown, len(expected) - shown),
     )
     ranked = trial.grid("menu-alias-ranking")
-    inside = [at for at, name in enumerate(expected) if not name.startswith("/se")]
+    inside = [at for at, name in enumerate(expected) if not name.startswith("/e")]
     run.require(
-        expected[:2] == ["/settings", "/setup"] and len(inside) >= 2,
-        "the registry gives /se a name, then an alias, then two that hold it inside, or this "
+        expected[:2] == ["/effort", "/exit"] and len(inside) >= 2,
+        "the registry gives /e a name, then an alias, then two that hold it inside, or this "
         "pins nothing: %r" % (expected,),
     )
     run.require(
-        expected.index("/setup") < min(inside),
+        expected.index("/exit") < min(inside),
         "the alias is above every name that holds it inside, in the expected list: %r"
         % (expected,),
     )
     run.require(
-        menu_header(ranked) == (len(expected), 0),
-        "the /se menu shows its %d entries and nothing more: %r"
-        % (len(expected), menu_header(ranked)),
+        offered(ranked) == expected[:shown],
+        "the /e menu shows the first %d of its %d entries: %r"
+        % (shown, len(expected), offered(ranked)),
     )
-    walked, windows, wrapped = walk_menu(trial, len(expected), "the /se menu")
+    walked, windows, wrapped = walk_menu(trial, len(expected), "the /e menu")
     run.require(
         [name for name, _category in walked] == expected
         and wrapped == walked[0]
@@ -8452,7 +8430,7 @@ def scenario_16(run):
         "the alias prefix outranks every name that holds it inside: %r" % (walked,),
     )
     run.require(
-        walked[1][1] == next(spec.category for spec in registry if "/setup" in spec.aliases),
+        walked[1][1] == next(spec.category for spec in registry if "/exit" in spec.aliases),
         "the alias is filed under its command's category: %r" % (walked[:2],),
     )
 
@@ -8466,24 +8444,20 @@ def scenario_16(run):
     # either way would fail here -- and that the registry still gives such a
     # tie is checked before the menu is.
     #
-    # `/et` is the ties across spellings: `/reset` and `/settings` have an `et`
-    # inside their names, the `/setup` alias has one too and comes after both
-    # though its command is before `/settings` in the registry, and `/effort`
-    # and the `/exit` alias, with an `e` and a `t` apart, come last in the
-    # same way.
+    # `/ce` is the ties across spellings: `/trace` and `/workspace` have a `ce`
+    # inside their names, and the `/balance` alias has one too and comes after
+    # both though its command, `/credits`, is before `/workspace` in the
+    # registry.
     #
     # Waited for by the draft as well as by the list: a list read before the
     # word is in the composer would be the last probe's.
-    #
-    # **Restated for fx v0.0.20** (`ranked_matches`): `/et` used to be the one
-    # tie probe, an alias kept in its command's registry place.
     def tied_alike(typed):
         """The expected list of `typed` and its first tier, ties of one kind only."""
         matches = ranked_matches(registry, typed)
         first = [name for tier, field, name in matches if (tier, field) == matches[0][:2]]
         return [name for _tier, _field, name in matches], first
 
-    for typed in ("/or", "/et"):
+    for typed in ("/or", "/ce"):
         expected, tied = tied_alike(typed)
         trial.send(b"\x15")
         trial.send(typed)
@@ -8506,8 +8480,8 @@ def scenario_16(run):
             )
         else:
             run.require(
-                expected[len(tied) : len(tied) + 1] == ["/setup"]
-                and canonical.index("/provider") < canonical.index(tied[-1]),
+                expected[len(tied) : len(tied) + 1] == ["/balance"]
+                and canonical.index("/credits") < canonical.index(tied[-1]),
                 "an alias of a command the registry has earlier comes after the tied names, or "
                 "this pins no spelling order: %r" % (expected,),
             )
@@ -8539,9 +8513,9 @@ def scenario_16(run):
         "an unknown sequence offers nothing at all: %r" % (panel_rows_text(empty),),
     )
 
-    # --- Escape closes it, and keeps it closed while the word grows ---------
+    # --- Escape closes it until the text changes, as in fx ------------------
     trial.send(b"\x15")
-    trial.send("/he")
+    trial.send("/hel")
     trial.wait_until(
         "the menu to be open before it is dismissed",
         lambda _t: offered(trial.peek()) == ["/help"],
@@ -8554,7 +8528,7 @@ def scenario_16(run):
     dismissed = trial.grid("menu-dismissed")
     run.require(offered(dismissed) == [], "Escape closed the menu: %r" % offered(dismissed))
     run.require(
-        composer_text(dismissed) == "/he",
+        composer_text(dismissed) == "/hel",
         "Escape left the draft alone: %r" % composer_text(dismissed),
     )
     # And it did **not** arm the composer's own double-Escape clear, which is
@@ -8563,15 +8537,10 @@ def scenario_16(run):
         hint_text(dismissed) is not None and "esc again to clear" not in hint_text(dismissed),
         "Escape armed the clear gesture instead of closing the menu: %r" % hint_text(dismissed),
     )
-    trial.send("l")
+    trial.send("p")
     trial.wait_until(
-        "the next letter to reach the composer",
-        lambda _t: composer_text(trial.peek()) == "/hel",
-    )
-    grown = trial.grid("menu-suppressed")
-    run.require(
-        offered(grown) == [],
-        "the dismissal survived the next letter of the same word: %r" % offered(grown),
+        "the next letter to open it again",
+        lambda _t: composer_text(trial.peek()) == "/help" and offered(trial.peek()) == ["/help"],
     )
 
     # --- and the trigger resets once the word is gone -----------------------
@@ -8662,10 +8631,10 @@ def scenario_16(run):
     # read off its panel and not off every slash-shaped row on the screen. And
     # the document is pressed against the band: its last written row is right
     # above the blank row the band's top keeps from it.
-    trial.send("/he")
+    trial.send("/hel")
     trial.wait_until(
         "a one-entry menu with the document directly above the band",
-        lambda _t: composer_text(trial.peek()) == "/he" and offered(trial.peek()) == ["/help"],
+        lambda _t: composer_text(trial.peek()) == "/hel" and offered(trial.peek()) == ["/help"],
     )
     pressed = trial.grid("menu-against-the-document")
     pressed_band = find_band(pressed)
@@ -8808,7 +8777,7 @@ def scenario_17(run):
     )
     newest = "recall " + run.nonce
     trial.send(newest + "\r")
-    trial.wait_for(second)
+    trial.wait_for_answer(second)
     trial.wait_until(
         "the composer to be empty after the second prompt",
         lambda _t: composer_text(trial.peek()) == "",
@@ -9022,6 +8991,7 @@ def scenario_17b(run):
     )
     second_prompt = "second " + run.nonce
     resumed.send(second_prompt + "\r")
+    resumed.wait_for_answer(second_marker)
     on_the_grid(resumed, second_marker, "the resumed session's own answer")
     run.require(
         fixture.request_count() == 2
@@ -9092,11 +9062,10 @@ def scenario_18(run):
     #
     # **Restated for fx's `/provider`** (`.prd/tui-phase4/receipts/d3`,
     # `provider-switch`: `* provider: Preparing …`, then `* provider: Switched to
-    # … with <model>. The next prompt starts a fresh conversation.`). `/setup`
-    # is upstream's alias for `/provider` (`src/interactive.rs`'s registry), and
-    # the line a switch finishes on is that sentence where it used to be
+    # … with <model>. The next prompt starts a fresh conversation.`). The
+    # line a switch finishes on is that sentence where it used to be
     # `[shell] provider=llmux`.
-    trial.send("/setup llmux\r")
+    trial.send("/provider llmux\r")
     # The line the switch is **finished** on. It is sent after the document was
     # committed and the configuration re-read from it, so waiting for it is
     # waiting for the reload rather than for the write -- which is the whole
@@ -9128,10 +9097,7 @@ def scenario_18(run):
 
     # --- and the next prompt goes to exactly one of them --------------------
     trial.send("say the marker\r")
-    trial.wait_until(
-        "the new provider's answer on the screen",
-        lambda _t: daemon_marker in trial.peek().text(),
-    )
+    trial.wait_for_answer(daemon_marker)
     answered = trial.grid("answered")
     run.require(
         daemon_marker in answered.text(),
@@ -9353,10 +9319,7 @@ def scenario_19(run):
 
     # --- one completed turn supplies the numerator -------------------------
     trial.send("say the marker\r")
-    trial.wait_until(
-        "the answer, and the usage that comes with it",
-        lambda _t: marker in trial.peek().text(),
-    )
+    trial.wait_for_answer(marker)
     trial.wait_until(
         "the context meter on the hint row",
         lambda _t: meters(hint_text(trial.peek())),
@@ -9388,6 +9351,7 @@ def scenario_19(run):
     )
     trial.grid("plain-model-chosen")
     trial.send("say the other marker\r")
+    trial.wait_for_answer(plain_marker)
     trial.wait_until(
         "the second answer, and its usage",
         lambda _t: plain_marker in trial.peek().text()
@@ -9554,7 +9518,7 @@ def scenario_21(run):
     )
 
     trial.send(b"\x0d")
-    trial.wait_for(atomic)
+    trial.wait_for_answer(atomic)
     sent = user_messages(fixture.requests()[0])[-1]
     run.require(run.nonce in sent, "the nonce this run minted is in the request xfx sent")
     run.require(
@@ -9582,7 +9546,7 @@ def scenario_21(run):
         % composer_text(renumbered),
     )
     trial.send(b"\x0d")
-    trial.wait_for(recalled)
+    trial.wait_for_answer(recalled)
     resent = user_messages(fixture.requests()[1])[-1]
     run.require(
         resent == "see " + second,
@@ -9782,7 +9746,7 @@ def scenario_20(run):
     )
 
     trial.send(b"1")
-    trial.wait_for(marker)
+    trial.wait_for_answer(marker)
     # A `require` rather than a wait, so a session that answers the question and
     # never gives the plane back fails on a named claim instead of on a timeout
     # whose message is about the harness.
@@ -9889,7 +9853,7 @@ def scenario_20(run):
     )
 
     trial.send(b"1")
-    trial.wait_for(written_marker)
+    trial.wait_for_answer(written_marker)
     run.require(
         read(trial.notes) == written,
         "`1` did not let the write through: %r" % read(trial.notes)[:60],
@@ -9994,7 +9958,7 @@ def scenario_20(run):
         )
 
     trial.send(b"1")
-    trial.wait_for(spelled_marker)
+    trial.wait_for_answer(spelled_marker)
     run.require(
         read(trial.notes) == spelled,
         "`1` did not let the collision write through: %r" % read(trial.notes)[:60],
@@ -10083,7 +10047,7 @@ def scenario_20(run):
     )
 
     trial.send(b"1")
-    trial.wait_for(control_marker)
+    trial.wait_for_answer(control_marker)
     run.require(
         read(trial.notes) == "\x1b" * 161,
         "`1` did not let the control write through",
@@ -10716,6 +10680,7 @@ def scenario_23(run):
     )
     trial.send(b"\r")
 
+    trial.wait_for_answer(marker)
     grid = on_the_grid(trial, marker, "the turn to carry on past the answered batch")
     grid = trial.grid("answered")
     carried = carried_results(fixture, "call-0")
@@ -10818,6 +10783,7 @@ def scenario_23b(run):
     )
     after = run.nonce + "-AFTER"
     trial.send("now say it " + after + "\r")
+    trial.wait_for_answer(marker)
     grid = on_the_grid(trial, marker, "the fresh turn after the cancelled question")
     grid = trial.grid("next-turn")
     run.require(
@@ -10856,6 +10822,7 @@ def scenario_23b(run):
     answered.send("go on then " + run.nonce + "\r")
     on_the_grid(answered, "Proceed?", "the question the answered run takes")
     answered.send(b"1")
+    answered.wait_for_answer(answered_marker)
     on_the_grid(answered, answered_marker, "the answered turn to reach its conclusion")
     answered.grid("answered")
     written = os.path.join(answered.workspace, fixtures.QUESTION_FOLLOWER_PATH)
@@ -10909,6 +10876,7 @@ def scenario_23b(run):
     # rather than at any absence above.
     after = run.nonce + "-AFTER"
     stopped.send("now say it " + after + "\r")
+    stopped.wait_for_answer(stopped_marker)
     grid = on_the_grid(stopped, stopped_marker, "the fresh turn after the interrupt")
     grid = stopped.grid("after-interrupt")
     run.require(
@@ -10976,6 +10944,7 @@ def scenario_24(run):
     )
     trial.grid("disclosed")
     trial.send(b"1")
+    trial.wait_for_answer(marker)
     on_the_grid(trial, marker, "the turn to carry on past the granted call")
     run.require(
         carried_results(fixture, "call-0") != [],
@@ -11016,6 +10985,7 @@ def scenario_24(run):
     resized.grid("revoked")
     on_the_grid(resized, ALWAYS_WORDING, "the repaint on the new screen")
     resized.send(b"1")
+    resized.wait_for_answer(marker)
     on_the_grid(resized, marker, "the turn to carry on once the frame had landed")
     run.require(
         read(resized.notes) == "beta\n",
@@ -11117,6 +11087,7 @@ def scenario_25(run):
     run.require(during.is_raw(), "the terminal is raw while a draft has the keys")
 
     allowed.send(b"\r")
+    allowed.wait_for_answer(marker)
     on_the_grid(allowed, marker, "the turn to carry on past the amended approval")
     # **The transcript, not the draft.** The draft row came down with the panel;
     # what has to survive is the sentence the model was really told, written when
@@ -11197,6 +11168,7 @@ def scenario_25(run):
     run.require(refused.modes().is_raw(), "the terminal is raw while the deny draft has the keys")
 
     refused.send(b"\r")
+    refused.wait_for_answer(marker)
     on_the_grid(refused, marker, "the turn to carry on past the amended refusal")
     on_the_grid(
         refused,
@@ -11257,6 +11229,7 @@ def scenario_25(run):
     )
     cancelled.grid("filled")
     cancelled.send(b"\x03")
+    cancelled.wait_for_answer(marker)
     grid = on_the_grid(cancelled, marker, "the turn to go on past the call Ctrl-C refused")
     grid = cancelled.grid("after-ctrl-c")
     run.require(
@@ -11574,6 +11547,7 @@ def scenario_26(run):
     )
 
     trial.send(b"3")  # deny
+    trial.wait_for_answer(edit_marker)
     grid = on_the_grid(trial, edit_marker, "the turn's own marker past the refused call")
     # The marker lands while the turn still owns the band, and on a floating
     # band its line can sit where the activity row was until the next frame
@@ -11799,6 +11773,7 @@ def scenario_26b(run):
     )
 
     trial.send(b"3")  # deny
+    trial.wait_for_answer(finish_marker)
     grid = on_the_grid(trial, finish_marker, "the turn's own marker past the refused call")
     # The marker alone is not proof the band has finished settling back down --
     # it arrives while the turn can still own the document's last row
@@ -11861,12 +11836,10 @@ def scenario_26b(run):
 
 # The six greys the document's own three roles are painted in, spelled out here
 # rather than read off anything the product shares with this file. They are
-# `src/tui/theme.rs`'s `DARK`/`LIGHT` tables at the roles `BODY` (index 4, the
-# grey a card's rail and the welcome line's brand are in), `NOTICE` (index 2)
-# and `DIM` (index 6, a turn's summary and the welcome line's version) -- the
-# three `Palette::document_retint` moves -- spelt `38;5;N`, the one spelling
-# the palette has whatever the terminal claims (`src/tui/theme.rs` `Palette`,
-# as upstream's builtins are).
+# `src/tui/theme.rs`'s built-in greys for the slots `BODY` (the grey a card's
+# rail is in), `NOTICE` and `DIM` (a turn's summary and the welcome line's
+# version), which `Shell::retint` moves -- spelt `38;5;N`, whatever the
+# terminal claims, as upstream's builtins are.
 #
 # A literal, because the question this scenario asks is *which* grey a cell
 # ended up in. A harness that built the expectation from a palette helper would
@@ -11907,7 +11880,7 @@ NOTICE_COMMAND = "/version"
 NOTICE_PREFIX = "» version: "
 
 # The warning grey a cancelled line's `▪` is painted in, in each palette
-# (`src/tui/theme.rs`'s `WARNING`, `DARK`/`LIGHT` at index 9).
+# (`src/tui/theme.rs`'s `Slot::Warning`).
 RETINT_DARK_WARNING = "\x1b[38;5;252m"
 RETINT_LIGHT_WARNING = "\x1b[38;5;238m"
 
@@ -12099,7 +12072,7 @@ def scenario_27(run):
     is its notices (`NOTICE`), a card's rail and the welcome line's brand
     (`BODY`, the hint grey) and the quiet rows, a turn's summary and the
     welcome line's version (`DIM`): exactly the three roles
-    `Palette::document_retint` moves. So the report must move all three, leave
+    `Shell::retint` moves. So the report must move all three, leave
     the answer plain (a re-tint that painted text it never coloured fails), and
     leave the user's own words in the card uncoloured.
 
@@ -12361,41 +12334,20 @@ def scenario_27(run):
     run.require(locked.session.wait_exit() == ("exited", 0), "the locked session left at 0")
     locked_fixture.stop()
 
-    # --- a report while the rest of the answer is still inside xfx -----------
+    # --- a report while a line is still being written ------------------------
     #
-    # Head and tail are in **one** `text-delta`, which is what makes the pending
-    # text a fact rather than a name: the fixture writes that event in a single
-    # chunk and only then holds the stream open, so a screen showing the head
-    # is a session that has already parsed the whole event -- and the tail it is
-    # not showing is held by the product, not by the producer. Which of the
-    # product's own buffers holds it is not readable from a screen; the pacer's
-    # timing has its own proof in `src/tui/pacer.rs`'s unit tests, and
-    # `8-streaming-render` makes the same release claim about the same shape --
-    # in paragraphs, each ended by a blank line, because a prose line is shown
-    # only once the presenter has seen what follows it (`3efe232`).
-    #
-    # **Restated for the plain answer** (`3efe232`): the claim used to be that
-    # the head was re-tinted in place and the tail painted in the light body
-    # grey. Prose has no palette colour now, so the head and the tail are each
-    # asserted **plain** -- which no palette can tell apart -- and the two
-    # palette halves of the claim move to the rows that carry one: what is
-    # already on the screen (the card's rail and the welcome line) is re-tinted
-    # while the tail is still inside the product, and xfx's own line written
-    # **after** the report -- the cancelled line the interrupt leaves
-    # (`receipts/f4`), its `▪` in the warning grey and its word in the body
-    # grey (`src/tui/shell.rs`'s `cancelled_line`) -- is in the light palette's,
-    # the palette now in force. It used to be a `stopping the turn` notice in
-    # the notice grey; the claim is the same, read on fx's line.
+    # A stream held open inside a line, in a code span nothing has closed: the
+    # line is on the screen, its words plain and its code in the body grey
+    # (`5e32bce2`), and none of it is in the document yet. The report must move
+    # it with the rows that are, and so must xfx's own line written **after**
+    # the report -- the cancelled line the interrupt leaves (`receipts/f4`), its
+    # `▪` in the warning grey and its word in the body grey
+    # (`src/tui/shell.rs`'s `cancelled_line`), in the palette now in force.
     head, tail = run.marker("head"), run.marker("tail")
-    paced = (
-        head
-        + "\n\n"
-        + "".join(("xx " * 33).rstrip() + "\n\n" for _ in range(3))
-        + tail
-        + "\n\n"
-    )
     pending_fixture = start_fixture(
-        run, [fixtures.hang(fixtures.text_delta("a", paced))], name="pending"
+        run,
+        [fixtures.hang(fixtures.text_delta("a", head + "\n\n" + tail + " and `half of a li"))],
+        name="pending",
     )
     pending = run.trial("pending-stream", gateway=pending_fixture, answer_probes=False)
     pending.wait_for(pty.THEME_PROBE)
@@ -12403,35 +12355,30 @@ def scenario_27(run):
     pending.settled()
     from_a_known_composer(run, pending, "pending-stream")
     pending.send("stream " + run.nonce + "\r")
-    pending.wait_for(head)
+    on_the_grid(pending, tail + " and half of a li", "the line that has not ended")
+    holding = pending.grid("stream-dark")
     run.require(
-        tail not in pending.text(),
-        "the head of the delta was on the screen and its tail had not been written at all",
-    )
-    holding = pending.grid("stream-dark-head")
-    run.require(
-        plain_marker(holding, head),
-        "what is already released carries no palette colour (%r)" % cell_attribute(holding, head),
+        plain_marker(holding, head) and plain_marker(holding, tail),
+        "what the answer says carries no palette colour (%r / %r)"
+        % (cell_attribute(holding, head), cell_attribute(holding, tail)),
     )
     run.require(
-        set(rail_attributes(holding)) == {RETINT_DARK_BODY},
-        "and the card above it is in the dark body grey (%r)" % rail_attributes(holding),
+        set(rail_attributes(holding)) == {RETINT_DARK_BODY}
+        and cell_attribute(holding, "half of a li") == RETINT_DARK_BODY,
+        "and the card above it and the code in it are in the dark body grey (%r / %r)"
+        % (rail_attributes(holding), cell_attribute(holding, "half of a li")),
     )
 
     pending.send(WENT_LIGHT)
     pending.wait_until(
         "what is on the screen to be recoloured mid-stream",
-        lambda _t: set(rail_attributes(pending.peek())) == {RETINT_LIGHT_BODY},
+        lambda _t: set(rail_attributes(pending.peek())) == {RETINT_LIGHT_BODY}
+        and cell_attribute(pending.peek(), "half of a li") == RETINT_LIGHT_BODY,
     )
-    run.require(
-        tail not in pending.text(),
-        "the tail was still inside the product when the screen was re-tinted",
-    )
-    pending.wait_for(tail)
-    final = pending.grid("stream-final")
+    final = pending.grid("stream-light")
     run.require(
         plain_marker(final, head) and plain_marker(final, tail),
-        "the head and the tail released after the report are both plain (%r / %r)"
+        "the answer is plain after the report too (%r / %r)"
         % (cell_attribute(final, head), cell_attribute(final, tail)),
     )
     run.require(
@@ -12440,8 +12387,7 @@ def scenario_27(run):
     )
     run.require(
         final.text().count(tail) == 1,
-        "the fixture's own end marker is on the screen exactly once (%d)"
-        % final.text().count(tail),
+        "the unfinished line is on the screen exactly once (%d)" % final.text().count(tail),
     )
     run.require(
         any(run.nonce in body for body in pending_fixture.bodies()),

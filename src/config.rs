@@ -62,6 +62,16 @@ pub const BACKEND_KEY: &str = "backend";
 /// The settings object holding which of the footer's optional segments are
 /// shown, upstream's spelling (`config_runtime.zig:1807-1826`, `c1db919`).
 pub const STATUS_LINE_KEY: &str = "statusLine";
+/// The same object by the name fx writes it under since v0.0.19, which wins
+/// where a file has both (`config_runtime.zig:3022-3050@v0.0.21`). A write goes
+/// to it in a file that has it, else to [`STATUS_LINE_KEY`], which every xfx
+/// reads.
+pub const STATUS_LINE_ALIAS: &str = "status_line";
+/// The settings key for the theme (`crate::tui`'s `theme_files`): `off`, `fx`,
+/// `light`, `dark`, a theme xfx ships, or the name of a file in
+/// `~/.xfx/themes`. Any string: a name nothing has is said at launch, not
+/// here.
+pub const THEME_KEY: &str = "theme";
 /// Whether the slash popup shows each command's category, upstream's key
 /// (`config_runtime.zig:63`, written by `/settings`).
 pub const SLASH_MENU_CATEGORIES_KEY: &str = "slash_menu_categories";
@@ -266,6 +276,8 @@ const PROFILE_ONLY_KEYS: &[&str] = &[
     SKILL_SYMLINK_AUTHORITIES_KEY,
     SLASH_MENU_CATEGORIES_KEY,
     STATUS_LINE_KEY,
+    STATUS_LINE_ALIAS,
+    THEME_KEY,
     "workspaces",
     "yolo_acknowledged",
 ];
@@ -971,6 +983,8 @@ pub struct RuntimeConfig {
     pub models: BTreeMap<String, String>,
     /// Which of the footer's optional segments the profile turned on.
     pub statusline: StatusLine,
+    /// What the profile's [`THEME_KEY`] says, as it is written.
+    pub theme: Option<String>,
     /// Whether the slash popup shows each command's category: on unless the
     /// profile turns it off (`settings_catalog.zig:61`, `app_lifecycle.zig:785`).
     pub slash_menu_categories: bool,
@@ -1064,6 +1078,13 @@ pub enum Launch {
 }
 
 impl RuntimeConfig {
+    /// The model the environment chose, when it chose one: this run's, and not
+    /// the profile's to keep (`runsProcessModel`,
+    /// `provider_runtime.zig:118-124@v0.0.21`).
+    pub fn process_model(&self) -> Option<&str> {
+        (self.sources.model == SettingSource::ProcessOverride).then_some(self.model.as_str())
+    }
+
     /// The home directory the profile is under: what the managed skill root
     /// `~/.xfx/skills` hangs off, and where the walk for workspace skill
     /// roots stops (`crate::skills::discovery`).
@@ -1476,6 +1497,7 @@ impl RuntimeConfig {
                 session: settings.statusline_session.unwrap_or(false),
                 workspace: settings.statusline_workspace.unwrap_or(false),
             },
+            theme: settings.theme,
             slash_menu_categories: settings.slash_menu_categories.unwrap_or(true),
             collapse_tool_calls: settings.collapse_tool_calls.unwrap_or(false),
             session_titles: settings.session_titles.unwrap_or(true),
@@ -1578,6 +1600,8 @@ struct Settings {
     statusline_context: Option<bool>,
     statusline_session: Option<bool>,
     statusline_workspace: Option<bool>,
+    /// `theme`.
+    theme: Option<String>,
     /// `slash_menu_categories`.
     slash_menu_categories: Option<bool>,
     /// `collapse_tool_calls`.
@@ -1630,6 +1654,9 @@ impl Settings {
         }
         if let Some(on) = incoming.statusline_workspace {
             self.statusline_workspace = Some(on);
+        }
+        if let Some(theme) = incoming.theme {
+            self.theme = Some(theme);
         }
         if let Some(on) = incoming.fast_mode {
             self.fast_mode = Some(on);
@@ -1814,8 +1841,22 @@ fn parse_layer(
                 )),
             }
         }
-        if let Some(value) = object.get(STATUS_LINE_KEY) {
-            parse_statusline(value, layer, &mut settings, diagnostics);
+        // The newer name last, so it wins item by item.
+        for key in [STATUS_LINE_KEY, STATUS_LINE_ALIAS] {
+            if let Some(value) = object.get(key) {
+                parse_statusline(key, value, layer, &mut settings, diagnostics);
+            }
+        }
+        // An empty one is none (`config_runtime.zig:2975-2979@v0.0.21`).
+        match object.get(THEME_KEY) {
+            None => {}
+            Some(Value::String(theme)) if theme.is_empty() => {}
+            Some(Value::String(theme)) => settings.theme = Some(theme.clone()),
+            Some(_) => diagnostics.push(Diagnostic::with_key(
+                layer,
+                DiagnosticCause::InvalidValue,
+                THEME_KEY,
+            )),
         }
         // Upstream's reading (`config_runtime.zig:1798-1805`): a string it can
         // parse, or `null` for the default. Anything else is a diagnostic and
@@ -1976,7 +2017,8 @@ fn parse_layer(
     settings
 }
 
-/// Reads one layer's `statusLine` object into `settings`.
+/// Reads one layer's `statusLine` object, or the one its newer name `key`
+/// holds, into `settings`.
 ///
 /// Upstream's reading (`config_runtime.zig:1807-1826`): the value is an object,
 /// each of the three items in it is a `bool`, and a key inside it that names no
@@ -1986,6 +2028,7 @@ fn parse_layer(
 /// an earlier layer said: a typo must not turn a segment the user can see into
 /// one they cannot.
 fn parse_statusline(
+    key: &str,
     value: &Value,
     layer: ConfigLayer,
     settings: &mut Settings,
@@ -1995,7 +2038,7 @@ fn parse_statusline(
         diagnostics.push(Diagnostic::with_key(
             layer,
             DiagnosticCause::InvalidValue,
-            STATUS_LINE_KEY,
+            key,
         ));
         return;
     };
@@ -2012,7 +2055,7 @@ fn parse_statusline(
             None => diagnostics.push(Diagnostic::with_key(
                 layer,
                 DiagnosticCause::InvalidValue,
-                &format!("{STATUS_LINE_KEY}.{item}"),
+                &format!("{key}.{item}"),
             )),
         }
     }
@@ -2444,13 +2487,16 @@ fn fx_first_error_refuses(layer: &Layer, global: bool, routing_fails: bool) -> O
     let history = |v: &Value| v.as_object().is_some_and(|o| bools(o, &["enabled"]));
     let effort = |v: &Value| v.is_null() || v.as_str().and_then(Effort::parse).is_some();
     let status_line = |v: &Value| v.as_object().map_or(!global, |o| bools(o, items));
+    // Its newer name's is ignored where it is no object, in either layer
+    // (`config_runtime.zig:3041-3043@v0.0.21`).
+    let renamed = |v: &Value| v.as_object().is_none_or(|o| bools(o, items));
     let switches = ["turn_end", "attention_required", "max"];
     let notifications = |v: &Value| v.as_object().is_some_and(|o| bools(o, &switches));
     let table = |v: &Value| RuleSet::parse(v).is_ok();
     let steps = |v: &Value| v.as_i64().is_some_and(|steps| steps >= 0);
     // A key, whether its value is one fx's parse takes, whether its error refuses.
     type Check<'a> = (&'a str, &'a dyn Fn(&Value) -> bool, bool);
-    let checks: [Check; 16] = [
+    let checks: [Check; 18] = [
         ("permission_mode", &mode, true),
         ("yolo_acknowledged", &Value::is_boolean, true),
         ("context_limits", &fx_context_limits, false),
@@ -2464,6 +2510,8 @@ fn fx_first_error_refuses(layer: &Layer, global: bool, routing_fails: bool) -> O
         (PROMPT_HISTORY_KEY, &history, true),
         (EFFORT_KEY, &effort, true),
         (STATUS_LINE_KEY, &status_line, true),
+        (STATUS_LINE_ALIAS, &renamed, true),
+        (THEME_KEY, &Value::is_string, true),
         (NOTIFICATIONS_KEY, &notifications, true),
         (PERMISSION_KEY, &table, true),
         ("max_agent_steps", &steps, true),
@@ -2725,6 +2773,26 @@ fn read_user_layer(
         (None, Some(path)) => read_layer(path, ConfigLayer::User, diagnostics),
         (None, None) => LayerRead::absent(),
     }
+}
+
+/// What the settings at `path` name as the theme now, in the workspace's own
+/// entry first as at launch: `Some(None)` where they name none, and `None` for
+/// a file that is there and does not read, which says nothing.
+pub(crate) fn saved_theme(path: &Path, workspace_root: &Path) -> Option<Option<String>> {
+    let mut unsaid = Vec::new();
+    let layer = read_layer(path, ConfigLayer::User, &mut unsaid);
+    if layer.present && layer.object.is_none() {
+        return None;
+    }
+    let object = layer.object.unwrap_or_default();
+    let named = |object: &Layer| {
+        let theme = object.get(THEME_KEY)?.as_str()?;
+        (!theme.is_empty()).then(|| theme.to_string())
+    };
+    let entry = exact_workspace_entry(&object, workspace_root, &mut unsaid)
+        .ok()
+        .flatten();
+    Some(entry.and_then(named).or_else(|| named(&object)))
 }
 
 /// Reads one settings file, recording why it was rejected and whether it was
@@ -3463,6 +3531,7 @@ mod tests {
             statusline_context: Some(true),
             statusline_session: None,
             statusline_workspace: None,
+            theme: Some("geist".to_string()),
             slash_menu_categories: Some(false),
             collapse_tool_calls: Some(true),
             session_titles: Some(false),
@@ -3494,6 +3563,7 @@ mod tests {
             "a layer that says nothing about the backend leaves its url alone"
         );
         assert_eq!(settings.statusline_context, Some(true));
+        assert_eq!(settings.theme.as_deref(), Some("geist"));
         assert_eq!(settings.slash_menu_categories, Some(false));
         assert_eq!(settings.collapse_tool_calls, Some(true));
         assert_eq!(settings.session_titles, Some(false));
@@ -3997,6 +4067,38 @@ mod tests {
             }
         );
         assert!(config.diagnostics.is_empty(), "{:?}", config.diagnostics);
+    }
+
+    #[test]
+    fn the_newer_name_of_the_status_line_wins_item_by_item() {
+        // `config_runtime.zig:3022-3050@v0.0.21`.
+        let (_root, config) = loaded_with_profile(
+            r#"{"status_line":{"context":false},"statusLine":{"context":true,"session":true}}"#,
+        );
+        assert!(!config.statusline.context && config.statusline.session);
+        assert!(config.diagnostics.is_empty(), "{:?}", config.diagnostics);
+        let (_root, config) = loaded_with_profile(r#"{"status_line":{"workspace":7}}"#);
+        assert_eq!(
+            config.diagnostics[0].setting_key.as_deref(),
+            Some("status_line.workspace")
+        );
+    }
+
+    #[test]
+    fn the_theme_is_the_profiles_and_any_word_is_one() {
+        let (_root, config) = loaded_with_profile(r#"{"theme":"Geist"}"#);
+        assert_eq!(config.theme.as_deref(), Some("Geist"));
+        let (_root, config) = loaded_with_profile(r#"{"theme":""}"#);
+        assert_eq!(config.theme, None);
+        assert!(config.diagnostics.is_empty(), "{:?}", config.diagnostics);
+        let (_root, config) = loaded_with_profile(r#"{"theme":["geist"]}"#);
+        assert_eq!(config.theme, None);
+        assert_eq!(
+            config.diagnostics[0].setting_key.as_deref(),
+            Some(THEME_KEY)
+        );
+        // A repository cannot dress its cloner's terminal.
+        assert!(PROFILE_ONLY_KEYS.contains(&THEME_KEY));
     }
 
     #[test]
@@ -4878,6 +4980,9 @@ mod tests {
             (r#"{"permission_mode": " ask"}"#, Some(Rejected)),
             (r#"{"notifications": {"max": "loud"}}"#, Some(Rejected)),
             (r#"{"statusLine": 5}"#, Some(Rejected)),
+            (r#"{"status_line": {"context": "x"}}"#, Some(Rejected)),
+            (r#"{"status_line": 5}"#, None),
+            (r#"{"theme": 5}"#, Some(Rejected)),
             (r#"{"statusLine": {"workspace": "x"}}"#, Some(Rejected)),
             (r#"{"prompt_history": {"enabled": "x"}}"#, Some(Rejected)),
             (
@@ -5013,7 +5118,6 @@ mod tests {
             // of an error a key only fx reads makes first. fx refuses or
             // stops on all but the first.
             (r#"{"backend": 5, "llmux_url": 5}"#, None),
-            (r#"{"theme": 5}"#, None),
             (r#"{"provider": "llmux"}"#, None),
             (r#"{"provider": "codex"}"#, None),
             (r#"{"providers": {"x": 5}}"#, None),
@@ -5116,7 +5220,14 @@ mod tests {
     /// does (`config_runtime.zig:1898-1953`).
     #[test]
     fn every_profile_key_xfx_reads_is_one_fxs_parse_checks() {
-        let not_checked = ["backend", "llmux_url", "workspaces", "credential_source"];
+        let not_checked = [
+            "backend",
+            "llmux_url",
+            "workspaces",
+            "credential_source",
+            // Of any type but an object it is ignored.
+            STATUS_LINE_ALIAS,
+        ];
         let project_safe = ["max_agent_steps", "context_limits"];
         for key in PROFILE_ONLY_KEYS
             .iter()

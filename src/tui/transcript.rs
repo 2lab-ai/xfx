@@ -5,10 +5,11 @@
 //! there **once** -- scrolled in with a literal newline so that when it leaves
 //! the top of the screen it is in the terminal's native scrollback, where the
 //! user's wheel and the user's `less` can still reach it, and where it stays
-//! after xfx exits. Nothing here ever rewrites one -- **including on a
-//! resize**: a terminal that changed size re-wrapped its own document by rules
-//! xfx does not model, and the one text this module still holds is the
-//! unfinished line ([`Transcript::resize_unfinished`]).
+//! after xfx exits. Nothing here rewrites one but a **resize**: a terminal that
+//! changed size re-wrapped the rows it had by rules xfx does not model, so the
+//! ones still on its screen are laid out again at the new width and written over
+//! them, from the lines kept for exactly that ([`written`]). What has scrolled
+//! off is left as it is.
 //!
 //! That is what the state here is for. A stream of text does not arrive one
 //! finished line at a time: a delta can be three characters that lengthen a row
@@ -19,8 +20,8 @@
 //! grew without wrapping scrolls nothing and is simply written again a little
 //! longer.
 //!
-//! Once a line is finished it is gone from here. There is nothing to remember
-//! about it, because nothing will ever repaint it.
+//! Once a line is finished nothing here writes over it. It is remembered for a
+//! screen of another size, and for nothing else.
 //!
 //! # Text is held as text until it lands
 //!
@@ -48,8 +49,13 @@ use unicode_segmentation::UnicodeSegmentation;
 
 use super::notice::Tone;
 use super::prose::{self, Continuation, Opening, ProseRow};
-use super::theme::{DocumentRow, Mode, Palette, Redraw};
+use super::theme::{DocumentRow, Palette, Redraw};
 use super::wrap;
+
+mod written;
+
+pub(crate) use written::{run_on, Laid, Layout, View};
+use written::{Open, Written};
 
 /// What a text *is*, which is what decides the colour the document row carrying
 /// it is written in.
@@ -74,6 +80,8 @@ pub(crate) enum Role {
     /// One of xfx's own lines about the session: a notice's body, and the
     /// lines that are not notices yet (the tool rows).
     Notice,
+    /// An address inside a notice's body: its colour, underlined.
+    Address,
     /// A notice's topic and its colon, in the colour of its tone at the normal
     /// weight ([`Tone::label`]). The glyph in front of it is the line's gutter
     /// ([`Gutter::Head`]), painted in the same colour and bold.
@@ -93,10 +101,22 @@ impl Role {
     fn paint(self, palette: Palette) -> Option<&'static str> {
         match self {
             Role::Plain => None,
-            Role::Notice => Some(palette.notice()),
+            Role::Notice | Role::Address => Some(palette.notice()),
             Role::Label(tone) => Some(tone.label(palette)),
             Role::Dim => Some(palette.dim()),
         }
+    }
+
+    /// `text` as a run of this role, opened and closed.
+    fn run(self, text: &str, palette: Palette) -> String {
+        let Some(open) = self.paint(palette) else {
+            return text.to_string();
+        };
+        let line = match self {
+            Role::Address => crate::markdown::ansi::UNDERLINE_OPEN,
+            _ => "",
+        };
+        format!("{open}{line}{text}{}", palette.reset())
     }
 }
 
@@ -439,7 +459,7 @@ impl Gutter {
     fn prefix(self, palette: Palette) -> String {
         match self {
             Gutter::None => String::new(),
-            Gutter::Rail => format!("{}\u{2503}{} ", palette.hint(), palette.reset()),
+            Gutter::Rail => format!("{}\u{2503}{} ", palette.card(), palette.reset()),
             Gutter::Indent | Gutter::Carried(_) | Gutter::NoticeIndent => "  ".to_string(),
             // The space inside the run, as upstream has it
             // (`transcript_blocks.zig:3451-3458@1790ba8e6`).
@@ -518,6 +538,7 @@ impl Gutter {
 /// the stream is gone by the time the rows are measured. Nothing here knows how
 /// wide the screen is; that question is asked once, at the moment the terminal
 /// is offered the rows ([`Transcript::emit_front`]).
+#[derive(Clone)]
 enum Op {
     /// This text arrived, and what it is. Never empty: an operation that adds
     /// no bytes would ask the terminal for nothing and is not queued at all.
@@ -538,7 +559,7 @@ enum Op {
     /// screen row and replace the ones the block had, what each of them is,
     /// how its writer draws each one it can draw again, and the mode the
     /// others were painted in ([`Transcript::queue_block`]).
-    Block(Vec<String>, Vec<DocumentRow>, Vec<Option<Redraw>>, Mode),
+    Block(Vec<String>, Vec<DocumentRow>, Vec<Option<Redraw>>),
     /// What is written from here on may be taken back
     /// ([`Transcript::queue_anchor`]).
     Anchor,
@@ -550,6 +571,9 @@ enum Op {
     /// Lines from here on are rows of this kind ([`Transcript::queue_kind`]).
     /// Queued only at a line boundary, like a gutter.
     Kind(DocumentRow),
+    /// The lines from here to the `None` are what this layout makes, or the
+    /// open block is ([`Transcript::queue_layout`]).
+    Layout(Option<Layout>),
 }
 
 /// The unfinished line, what the screen already shows of it, and the text that
@@ -670,6 +694,11 @@ pub(crate) struct Transcript {
     /// is on the terminal, and a vector the screen refused must leave them
     /// owed exactly as a refused append always did ([`Landed::None`]).
     staged: Option<Staged>,
+    /// What the terminal has been given, for a screen of another size
+    /// ([`Self::lay_again`]), and the part of it that call last began with and
+    /// how many of its rows were for the scrollback.
+    written: Written,
+    laid: (usize, usize),
     /// The long rows the last write of a block cut, and the ones this write
     /// has cut so far, each with the width it was cut for and what it was cut
     /// to ([`Self::cut_for_screen`]).
@@ -717,6 +746,25 @@ impl KeptRow {
     }
 }
 
+/// How much of the document a screen still had when its size had changed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Held {
+    /// This many of the terminal's rows, as it has them now: it was asked.
+    Measured(usize),
+    /// This many rows as they were written, on a screen that has `grown` by so
+    /// many, and what the terminal did with them is not known.
+    Written { rows: usize, grown: usize },
+}
+
+/// What a screen of another size is given ([`Transcript::lay_again`]).
+pub(crate) struct Again {
+    /// How many rows at the top of the screen are not the document's: what was
+    /// in the scrollback over it, which a terminal that grows gives back.
+    pub(crate) foreign: usize,
+    /// The document's rows, for an erased screen.
+    pub(crate) append: Append,
+}
+
 /// The committed state [`Transcript::stage`] saved, and the operations taken
 /// off the queue since, oldest first.
 ///
@@ -733,6 +781,7 @@ struct Staged {
     block: bool,
     block_frozen: usize,
     since_anchor: Option<usize>,
+    laid: (usize, usize),
     taken: Vec<Op>,
 }
 
@@ -761,6 +810,8 @@ impl Transcript {
             kept: false,
             block_open: false,
             staged: None,
+            written: Written::new(),
+            laid: (usize::MAX, 0),
             kept_rows: RefCell::default(),
             #[cfg(test)]
             cut_long: std::cell::Cell::new(0),
@@ -946,26 +997,13 @@ impl Transcript {
     ///
     /// Starts on a row of its own: an open line of text is ended first.
     ///
-    /// `redraws` is how the writer draws each row in each mode, `None` for a
-    /// row it cannot draw again ([`Redraw`]), and `painted` the mode every
-    /// other row was painted in. A theme report pays its recolour before the
-    /// appends of the same tick (`super::event_loop`'s `commit_document`), and
-    /// none at all while the screen is not one it can describe, so a block
-    /// queued before the report and landing after it would land in the old
-    /// palette with nothing left owed. So **every row is written in the
-    /// palette in force when it lands**: a row drawn again as its writer
-    /// draws it there, and any other -- a stopped call's own line, the lines
-    /// written under an open group -- painted in the other mode is written
-    /// recoloured by the rules a report would apply to it on the screen
-    /// ([`recoloured`]), as upstream rewrites such entries' bytes at the
-    /// switch (`retintEntriesForTheme`, `store.zig:3743-3750@481104fd`)
-    /// rather than drawing them anew.
+    /// `redraws` is what finds each row of a tool group again, `None` for any
+    /// other ([`Redraw`]).
     pub(crate) fn queue_block(
         &mut self,
         rows: Vec<String>,
         kinds: Vec<DocumentRow>,
         redraws: Vec<Option<Redraw>>,
-        painted: Mode,
     ) -> bool {
         // One with nothing left in it gives back every row it has.
         if rows.is_empty() && !self.block_open {
@@ -988,8 +1026,7 @@ impl Transcript {
         if matches!(self.queue.back(), Some(Op::Block(..))) {
             self.queue.pop_back();
         }
-        self.queue
-            .push_back(Op::Block(rows, kinds, redraws, painted));
+        self.queue.push_back(Op::Block(rows, kinds, redraws));
         self.open = true;
         self.block_open = true;
         true
@@ -1170,10 +1207,8 @@ impl Transcript {
                 kind: *kind,
                 ..self.unchanged(Append::nothing())
             }),
-            Op::Block(rows, kinds, redraws, painted) => {
-                Some(self.prepare_block(rows, kinds, redraws, *painted, palette))
-            }
-            Op::Anchor => Some(self.unchanged(Append::nothing())),
+            Op::Block(rows, kinds, redraws) => Some(self.prepare_block(rows, kinds, redraws)),
+            Op::Anchor | Op::Layout(_) => Some(self.unchanged(Append::nothing())),
             Op::TakeBack => {
                 let gone = self.since_anchor.unwrap_or(0);
                 Some(self.unchanged(Append {
@@ -1217,17 +1252,12 @@ impl Transcript {
     /// Only ever in front of a committed tail that is empty or is this block:
     /// [`Self::queue_block`] ends an open line before it queues one.
     ///
-    /// A row its writer can draw again is written as it draws it in
-    /// `palette`, the session's now, and its drawings go with it, cut to the
-    /// same width. Any other row it writes was painted in `painted_in`; when
-    /// that is not `palette`'s mode it is written recoloured ([`recoloured`]).
+    /// What finds a row again goes with it, cut to the same width.
     fn prepare_block(
         &self,
         rows: &[String],
         kinds: &[DocumentRow],
         redraws: &[Option<Redraw>],
-        painted_in: Mode,
-        palette: Palette,
     ) -> Prepared {
         let (frozen, painted) = if self.block {
             (self.block_frozen, self.painted)
@@ -1238,16 +1268,8 @@ impl Transcript {
         let ellipsized = |row: &str, cols: u16| self.cut_for_screen(row, cols);
         let mut written: Vec<String> = rows
             .iter()
-            .enumerate()
             .skip(frozen)
-            .map(|(index, row)| match redraw_of(index) {
-                Some(redraw) => ellipsized(redraw.drawn(palette.mode), self.cols),
-                None if painted_in != palette.mode => {
-                    let kind = kinds.get(index).copied().unwrap_or_default();
-                    ellipsized(&recoloured(row, kind, palette), self.cols)
-                }
-                None => ellipsized(row, self.cols),
-            })
+            .map(|row| ellipsized(row, self.cols))
             .collect();
         // A block that lost rows must not leave their text behind: the rows it
         // occupied are still its until a write clears them -- and once that
@@ -1455,9 +1477,12 @@ impl Transcript {
     /// frame is being assembled ([`Self::stage`]), so a frame that never lands
     /// can put it back.
     fn take_front(&mut self) {
-        let taken = self.queue.pop_front();
-        if let (Some(staged), Some(op)) = (&mut self.staged, taken) {
-            staged.taken.push(op);
+        let Some(op) = self.queue.pop_front() else {
+            return;
+        };
+        match &mut self.staged {
+            Some(staged) => staged.taken.push(op),
+            None => self.written.take(op, self.cols, self.kept),
         }
     }
 
@@ -1485,14 +1510,18 @@ impl Transcript {
             block: self.block,
             block_frozen: self.block_frozen,
             since_anchor: self.since_anchor,
+            laid: self.laid,
             taken: Vec::new(),
         });
     }
 
     /// The vector the staged operations were written into landed: they are
-    /// the terminal's, and nothing is kept.
+    /// the terminal's, and are remembered as such.
     pub(crate) fn settle(&mut self) {
-        self.staged = None;
+        let taken = self.staged.take().map(|staged| staged.taken);
+        for op in taken.into_iter().flatten() {
+            self.written.take(op, self.cols, self.kept);
+        }
     }
 
     /// The vector did not land, so none of its rows is on the terminal: the
@@ -1512,20 +1541,131 @@ impl Transcript {
         self.block = staged.block;
         self.block_frozen = staged.block_frozen;
         self.since_anchor = staged.since_anchor;
+        self.laid = staged.laid;
         for op in staged.taken.into_iter().rev() {
             self.queue.push_front(op);
         }
     }
 
+    /// Queues that what is written until the next call, or the block that is
+    /// open, is what `layout` makes of it at this width, for a screen of
+    /// another ([`Self::lay_again`]). `None` ends it.
+    pub(crate) fn queue_layout(&mut self, layout: Option<Layout>) {
+        self.queue.push_back(Op::Layout(layout));
+    }
+
+    /// The document for a screen of another size: what was on the old one --
+    /// its last rows, as `held` says -- laid out at `to`, everything queued
+    /// with it, and at least `room` rows of it where there are that many.
+    /// `slip` says that the rows the last call gave cannot be relied on, nor so
+    /// many over them ([`super::resized::Proof::slip`]).
+    ///
+    /// Inside a staged frame, whose rows these are: the queue is taken as if
+    /// it had been written, up to a half answer taken back, which the next
+    /// write decides on its own.
+    pub(crate) fn lay_again(
+        &mut self,
+        held: Held,
+        slip: Option<usize>,
+        from: View,
+        to: View,
+        room: usize,
+    ) -> Again {
+        let before = self.written.rows(from);
+        let mut written = self.written.clone();
+        while !matches!(self.queue.front(), None | Some(Op::TakeBack)) {
+            if let (Some(op), Some(staged)) = (self.queue.pop_front(), &mut self.staged) {
+                written.take(op.clone(), to.cols, self.kept);
+                staged.taken.push(op);
+            }
+        }
+        let mut after = written.rows(to);
+        // The first row of `before` that was still on the old screen, and the
+        // rows over the document that were on it too.
+        let (first, foreign) = match held {
+            // The rows a terminal gives back to a taller screen are let go
+            // again rather than written over, whether it gave any or not.
+            Held::Written { rows, grown } => (
+                before.len().saturating_sub(rows),
+                if written.whole() && rows >= before.len() {
+                    grown
+                } else {
+                    0
+                },
+            ),
+            Held::Measured(rows) => {
+                let mut left = rows;
+                let mut first = before.len();
+                while left > 0 && first > 0 {
+                    first -= 1;
+                    left = left.saturating_sub(run_on(&before[first].laid.text, to.cols));
+                }
+                (first, if written.whole() { left } else { 0 })
+            }
+        };
+        let first = match slip {
+            None => first,
+            Some(over) => {
+                let (from, gone) = self.laid;
+                let begins = before.iter().position(|row| row.part >= from);
+                // What a taller screen has over them, where it was not asked.
+                let given = match held {
+                    Held::Written { grown, .. } => grown,
+                    Held::Measured(_) => 0,
+                };
+                first
+                    .saturating_sub(gone + given)
+                    .min(begins.unwrap_or(first))
+                    .saturating_sub(over)
+            }
+        };
+        let first = self.written.find(&before, first, &after, from, to);
+        let since_anchor = written.since_anchor(&after);
+        let Open {
+            mut text,
+            mut roles,
+            mut rows,
+            block,
+            gutter,
+            kind,
+        } = written.open_line(to);
+        self.gutter = gutter;
+        self.block_frozen = 0;
+        if block {
+            (self.block_frozen, rows) = freeze_block(0, rows);
+        } else if let Some(gutter) = freeze(
+            &mut text,
+            &mut roles,
+            &mut rows,
+            inner(to.cols, gutter),
+            gutter,
+        ) {
+            self.gutter = gutter;
+        }
+        (self.tail, self.roles, self.painted) = (text, roles, rows);
+        (self.block, self.kind, self.since_anchor) = (block, kind, since_anchor);
+        let rows = after.split_off(first.min(after.len().saturating_sub(room)));
+        self.laid = (
+            rows.first().map_or(usize::MAX, |row| row.part),
+            rows.len().saturating_sub(room),
+        );
+        Again {
+            foreign,
+            append: Append {
+                scroll: rows.len(),
+                kinds: rows.iter().map(|row| row.laid.kind).collect(),
+                redraws: rows.iter().map(|row| row.laid.redraw.clone()).collect(),
+                rows: rows.into_iter().map(|row| row.laid.text).collect(),
+                release: 0,
+            },
+        }
+    }
+
     /// Re-wraps the unfinished line for a screen that changed width.
     ///
-    /// **The only thing on this side of the divider a resize may touch**, and
-    /// the boundary is what the whole module is built on. Every finished line
-    /// was written into the terminal's own document once and is in its native
-    /// scrollback now, where the terminal re-wrapped it by rules xfx does not
-    /// model and no repaint of this phase's could reach it. The tail is the one
-    /// text still held here, and the rows it occupies are what the **next**
-    /// append measures its scroll against: left at the old width
+    /// The rows it occupies are what the **next** append measures its scroll
+    /// against, until the screen has been written again
+    /// ([`Self::lay_again`]): left at the old width
     /// they would be too few after a narrowing -- the renderer would treat rows
     /// nobody painted as settled, which is the silent loss this path counts in
     /// `usize` to avoid -- and too many after a widening, which scrolls a row
@@ -1576,62 +1716,6 @@ fn freeze_block(frozen: usize, rows: usize) -> (usize, usize) {
         return (frozen, rows);
     }
     (frozen + (rows - MAX_TAIL_ROWS), MAX_TAIL_ROWS)
-}
-
-/// `row`, painted in the other mode than `palette`'s, as a theme report would
-/// leave it once on the screen: every foreground this crate spells -- `38;5`,
-/// bold or not -- replaced by what
-/// [`Palette::document_retint_in`] answers for that colour on a row of
-/// `kind`, which is the rule `super::grid::Grid::retint_document` applies
-/// cell by cell, and every other byte as it is. A colour that rule leaves is
-/// left here. So a stopped call's argument drawn dark is light's 247, as
-/// upstream's token table makes it, not the 245 a fresh light drawing has.
-pub(crate) fn recoloured(row: &str, kind: DocumentRow, palette: Palette) -> String {
-    let mut out = String::with_capacity(row.len());
-    let mut rest = row;
-    while !rest.is_empty() {
-        if let Some(len) = super::pacer::escape_at(rest) {
-            let sequence = &rest[..len];
-            match recoloured_sequence(sequence, kind, palette) {
-                Some(wanted) => out.push_str(&wanted),
-                None => out.push_str(sequence),
-            }
-            rest = &rest[len..];
-            continue;
-        }
-        // Up to the next escape; the whole rest when there is none, or when
-        // the one at the head is nothing `escape_at` measures.
-        let text = rest
-            .find('\u{1b}')
-            .filter(|&at| at > 0)
-            .unwrap_or(rest.len());
-        out.push_str(&rest[..text]);
-        rest = &rest[text..];
-    }
-    out
-}
-
-/// One SGR sequence a row holds, recoloured by [`recoloured`]'s rule, or
-/// `None` when it is not a foreground of this crate's or the rule leaves it.
-fn recoloured_sequence(sequence: &str, kind: DocumentRow, palette: Palette) -> Option<String> {
-    use super::check::{number, Color};
-    let body = sequence.strip_prefix("\u{1b}[")?.strip_suffix('m')?;
-    let (bold, colour) = match body.strip_prefix("1;") {
-        Some(colour) => (true, colour),
-        None => (false, body),
-    };
-    let params: Vec<&str> = colour.split(';').collect();
-    // A direct (`38;2`) foreground is none of this crate's: it spells every
-    // grey `38;5` (`super::theme::Palette`).
-    let ["38", "5", index] = params.as_slice() else {
-        return None;
-    };
-    let colour = Color::Indexed(number(index)?);
-    let wanted = palette.document_retint_in(kind, colour)?;
-    Some(match (bold, wanted.strip_prefix("\u{1b}[")) {
-        (true, Some(foreground)) => format!("\u{1b}[1;{foreground}"),
-        _ => wanted.to_string(),
-    })
 }
 
 /// One block row as it is written at `cols`: whole when it fits, and cut one
@@ -1976,10 +2060,7 @@ fn paint(text: &str, roles: &Roles, at: usize, drawn: usize, palette: Palette) -
         return text.to_string();
     }
     if let Some(role) = roles.only(at..at + painted.len()) {
-        return match role.paint(palette) {
-            None => text.to_string(),
-            Some(open) => format!("{open}{painted}{}{past}", palette.reset()),
-        };
+        return role.run(painted, palette) + past;
     }
     // More than one role on this row. The runs are found by **grapheme
     // cluster** rather than by byte, so a combining mark that arrived in a
@@ -2005,16 +2086,8 @@ fn paint(text: &str, roles: &Roles, at: usize, drawn: usize, palette: Palette) -
 
 /// One run of one role onto the row being built.
 fn push_run(row: &mut String, text: &str, role: Role, palette: Palette) {
-    if text.is_empty() {
-        return;
-    }
-    match role.paint(palette) {
-        None => row.push_str(text),
-        Some(open) => {
-            row.push_str(open);
-            row.push_str(text);
-            row.push_str(palette.reset());
-        }
+    if !text.is_empty() {
+        row.push_str(&role.run(text, palette));
     }
 }
 
@@ -2179,19 +2252,16 @@ pub(crate) fn normalize(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tui::theme::{Drawn as _, Slot};
 
     // -----------------------------------------------------------------------
     // roles
     // -----------------------------------------------------------------------
 
-    /// What xfx's own lines are painted in, dark -- written out rather than
-    /// asked for: a case that read it off the palette would pass whatever the
-    /// palette said, including nothing at all.
-    const NOTICE_DARK: &str = "\u{1b}[38;5;250m";
-    /// The light one's.
-    const NOTICE_LIGHT: &str = "\u{1b}[38;5;241m";
-    /// The quiet rows' grey (a turn's summary), dark.
-    const DIM_DARK: &str = "\u{1b}[38;5;245m";
+    /// The slot xfx's own lines are painted in.
+    const NOTICE: &str = Slot::NoticeText.tag();
+    /// The quiet rows' slot: a turn's summary.
+    const DIM: &str = Slot::Dim.tag();
     /// What ends every one of them.
     const RESET: &str = "\u{1b}[0m";
 
@@ -2209,7 +2279,7 @@ mod tests {
     /// concerned and must survive every one of these cases.
     fn unpainted(row: &str) -> String {
         let mut text = row.to_string();
-        for sequence in [NOTICE_DARK, NOTICE_LIGHT, DIM_DARK, RESET] {
+        for sequence in [NOTICE, DIM, RESET] {
             text = text.replace(sequence, "");
         }
         text
@@ -2228,10 +2298,7 @@ mod tests {
 
         assert_eq!(
             append.rows,
-            vec![
-                format!("{DIM_DARK}abcd{RESET}"),
-                format!("{DIM_DARK}efgh{RESET}"),
-            ]
+            vec![format!("{DIM}abcd{RESET}"), format!("{DIM}efgh{RESET}"),]
         );
         // and the colour cost the row no cell: the text is wrapped at four
         // columns, not at four bytes of sequence plus four columns.
@@ -2292,7 +2359,7 @@ mod tests {
 
         assert_eq!(
             wire[0],
-            format!("{DIM_DARK}{}{RESET}", "x".repeat(20)),
+            format!("{DIM}{}{RESET}", "x".repeat(20)).drawn(),
             "the dim row's colour was not closed inside the cut"
         );
         assert_eq!(
@@ -2353,7 +2420,10 @@ mod tests {
         transcript.queue_push("a plain row after it", Role::Plain);
         let wire = on_the_wire(drain(&mut transcript, DARK_256), COLS);
 
-        assert_eq!(wire[0], format!("{NOTICE_DARK}{}{RESET}", "n".repeat(20)));
+        assert_eq!(
+            wire[0],
+            format!("{NOTICE}{}{RESET}", "n".repeat(20)).drawn()
+        );
         assert_eq!(foreground(&wire), super::super::check::Color::Default);
     }
 
@@ -2372,9 +2442,9 @@ mod tests {
                 // The space this row hangs past the margin is kept, after the
                 // reset: the rows still tile the text, and what the painter
                 // cuts is exactly the part that is not drawn ([`drawn`]).
-                format!("{NOTICE_DARK}a notice{RESET} "),
-                format!("{NOTICE_DARK}that {RESET}"),
-                format!("{NOTICE_DARK}wraps{RESET}"),
+                format!("{NOTICE}a notice{RESET} "),
+                format!("{NOTICE}that {RESET}"),
+                format!("{NOTICE}wraps{RESET}"),
             ]
         );
         assert_eq!(
@@ -2414,7 +2484,7 @@ mod tests {
         );
         assert_eq!(
             wire.last().expect("the row"),
-            &format!("{NOTICE_DARK}{}{RESET}", "x".repeat(20))
+            &format!("{NOTICE}{}{RESET}", "x".repeat(20)).drawn()
         );
         assert_eq!(foreground(&wire), super::super::check::Color::Default);
     }
@@ -2432,11 +2502,11 @@ mod tests {
         let mut transcript = Transcript::new(80);
         assert_eq!(
             transcript.push_as("half ", Role::Notice, DARK_256).rows,
-            vec![format!("{NOTICE_DARK}half {RESET}")]
+            vec![format!("{NOTICE}half {RESET}")]
         );
         assert_eq!(
             transcript.push_as("and half", Role::Notice, LIGHT_256).rows,
-            vec![format!("{NOTICE_LIGHT}half and half{RESET}")],
+            vec![format!("{NOTICE}half and half{RESET}")],
             "the rewritten tail kept the palette the first half landed in"
         );
     }
@@ -2463,16 +2533,12 @@ mod tests {
         assert_eq!(
             rows,
             vec![
-                format!("{NOTICE_DARK}one {RESET}"),
-                format!("{NOTICE_DARK}answer{RESET}"),
+                format!("{NOTICE}one {RESET}"),
+                format!("{NOTICE}answer{RESET}"),
             ]
         );
         for row in &rows {
-            assert_eq!(
-                row.matches(NOTICE_DARK).count(),
-                1,
-                "{row:?} was opened twice"
-            );
+            assert_eq!(row.matches(NOTICE).count(), 1, "{row:?} was opened twice");
             assert_eq!(row.matches(RESET).count(), 1, "{row:?} was closed twice");
         }
     }
@@ -2500,7 +2566,7 @@ mod tests {
 
         assert_eq!(
             appends.last().expect("the answer's own append").rows,
-            vec![format!("you said{NOTICE_DARK} and xfx answered{RESET}")]
+            vec![format!("you said{NOTICE} and xfx answered{RESET}")]
         );
     }
 
@@ -2517,9 +2583,7 @@ mod tests {
 
         assert_eq!(
             rows,
-            vec![format!(
-                "{DIM_DARK}answer{RESET}{NOTICE_DARK}[notice]{RESET}"
-            )]
+            vec![format!("{DIM}answer{RESET}{NOTICE}[notice]{RESET}")]
         );
         assert_eq!(unpainted(&rows[0]), "answer[notice]");
         assert_eq!(transcript.tail_rows(), 1, "the role change took a row");
@@ -2540,8 +2604,8 @@ mod tests {
             rows,
             vec![
                 "said".to_string(),
-                format!("said{NOTICE_DARK} first{RESET}"),
-                format!("{NOTICE_DARK}answer{RESET}"),
+                format!("said{NOTICE} first{RESET}"),
+                format!("{NOTICE}answer{RESET}"),
             ]
         );
         assert_eq!(transcript.role_runs(), 1, "the finished line's runs stayed");
@@ -2566,7 +2630,7 @@ mod tests {
             .expect("one row")
             .clone();
 
-        assert_eq!(row, format!("e\u{301}{NOTICE_DARK}rror{RESET}"));
+        assert_eq!(row, format!("e\u{301}{NOTICE}rror{RESET}"));
         assert_eq!(unpainted(&row), "e\u{301}rror");
         assert_eq!(
             wrap::width(&unpainted(&row)),
@@ -2597,10 +2661,7 @@ mod tests {
         );
         assert_eq!(
             transcript.push_as("z", Role::Notice, DARK_256).rows,
-            vec![
-                format!("{NOTICE_DARK}yyyy{RESET}"),
-                format!("{NOTICE_DARK}z{RESET}")
-            ],
+            vec![format!("{NOTICE}yyyy{RESET}"), format!("{NOTICE}z{RESET}")],
             "the kept row lost the role of the text still in it"
         );
     }
@@ -2615,7 +2676,7 @@ mod tests {
         let mut transcript = Transcript::new(80);
         transcript.queue_push("a notice", Role::Notice);
         let refused = transcript.emit_front(DARK_256, |append| {
-            assert_eq!(append.rows, vec![format!("{NOTICE_DARK}a notice{RESET}")]);
+            assert_eq!(append.rows, vec![format!("{NOTICE}a notice{RESET}")]);
             Landed::None("the screen said no")
         });
         assert!(matches!(refused, Some(Err("the screen said no"))));
@@ -2626,7 +2687,7 @@ mod tests {
                 .into_iter()
                 .flat_map(|append| append.rows)
                 .collect::<Vec<_>>(),
-            vec![format!("{NOTICE_LIGHT}a notice{RESET}")],
+            vec![format!("{NOTICE}a notice{RESET}")],
             "the retry was painted for the palette the refusal happened in"
         );
     }
@@ -2650,7 +2711,7 @@ mod tests {
 
         assert_eq!(
             rows,
-            vec![format!("{NOTICE_DARK}plain \u{1b}[1mbold\u{1b}[0m{RESET}")]
+            vec![format!("{NOTICE}plain \u{1b}[1mbold\u{1b}[0m{RESET}")]
         );
     }
 
@@ -2872,7 +2933,7 @@ mod tests {
         );
         // "repeats every styled nested blockquote rule on word-aware
         // continuations": the rules, dim, ahead of the bold.
-        let rule = "\u{1b}[2m\u{2502} \u{1b}[22m";
+        let rule = "\u{1b}[2m\u{1b}[38;9;26m\u{2502} \u{1b}[39m\u{1b}[22m";
         let rows = answer_rows(
             20,
             &format!("{rule}{rule}\u{1b}[1malpha beta gamma delta\u{1b}[22m"),
@@ -3008,39 +3069,23 @@ mod tests {
     }
 
     #[test]
-    fn a_card_word_that_ends_at_the_margin_before_a_space_leaves_an_empty_row() {
-        // The width's prefix stops before the space that would cross, so with
-        // no space inside it the row is the word; the next cut begins on that
-        // space, finds it as its last, keeps nothing before it and drops it --
-        // a row with the rail and nothing on it (`:59-64`, `:369-381`).
-        assert_eq!(
-            card_rows(6, "aaaa bbbb"),
-            railed_rows(&["aaaa", "", "bbbb"])
-        );
-    }
-
-    #[test]
-    fn a_card_word_that_ends_at_the_margin_goes_down_when_a_space_before_it_fits() {
-        // The same prefix with an earlier space in it: the cut is at that
-        // space, so the word that filled the row starts the next one.
+    fn a_card_word_that_ends_at_the_margin_stays_and_takes_its_blanks_off_both_rows() {
+        // `wrapCut` (`user_message_card.zig:277-292@1790ba8e6`): the blank
+        // right after the row's last column is a break too, whether or not an
+        // earlier one fits, and the rows on each side of a break have none of
+        // its blanks.
+        assert_eq!(card_rows(6, "aaaa bbbb"), railed_rows(&["aaaa", "bbbb"]));
         assert_eq!(
             card_rows(11, "aaaa bbbb cccc"),
-            railed_rows(&["aaaa", "bbbb cccc"])
+            railed_rows(&["aaaa bbbb", "cccc"])
         );
-    }
-
-    #[test]
-    fn a_card_keeps_every_space_but_the_one_it_breaks_at() {
-        // Only one space is dropped per break (`skip_bytes = sp + 1`): the
-        // rest of a run stays where it fell, the row's bold over it, and a
-        // continuation row can begin with blanks or be nothing but them.
-        assert_eq!(card_rows(6, "aa   bb"), railed_rows(&["aa ", " bb"]));
+        assert_eq!(card_rows(6, "aa   bb"), railed_rows(&["aa", "bb"]));
         assert_eq!(
             card_rows(6, &format!("a{}b", " ".repeat(10))),
-            railed_rows(&["a  ", "   ", "   b"])
+            railed_rows(&["a", "b"])
         );
-        // A space after a word that fills the row is a row of its own.
-        assert_eq!(card_rows(6, "aaaa "), railed_rows(&["aaaa", " "]));
+        // What the person typed at the end of a line is on no row of its own.
+        assert_eq!(card_rows(6, "aaaa "), railed_rows(&["aaaa"]));
     }
 
     #[test]
@@ -3839,7 +3884,7 @@ mod tests {
         // the line before it keeps its own.
         let mut transcript = Transcript::new(20);
         transcript.queue_push("  1) Proceed?", Role::Plain);
-        transcript.queue_kind(DocumentRow::Answer);
+        transcript.queue_kind(DocumentRow::ToolStopped);
         transcript.queue_push("     a long answer that wraps", Role::Plain);
         transcript.queue_end_line();
         transcript.queue_kind(DocumentRow::Plain);
@@ -3867,7 +3912,9 @@ mod tests {
             .collect();
         assert!(!answer.is_empty(), "{recorded:?}");
         assert!(
-            answer.iter().all(|(_, kind)| *kind == DocumentRow::Answer),
+            answer
+                .iter()
+                .all(|(_, kind)| *kind == DocumentRow::ToolStopped),
             "{recorded:?}"
         );
         assert!(
@@ -3902,7 +3949,6 @@ mod tests {
                 DocumentRow::Plain,
             ],
             Vec::new(),
-            Mode::Dark,
         );
         let appends = drain(&mut transcript, DARK_256);
         assert_eq!(
@@ -3916,12 +3962,7 @@ mod tests {
             ]
         );
         // An all-plain block records nothing.
-        transcript.queue_block(
-            rows(&["a", "b"]),
-            vec![DocumentRow::Plain; 2],
-            Vec::new(),
-            Mode::Dark,
-        );
+        transcript.queue_block(rows(&["a", "b"]), vec![DocumentRow::Plain; 2], Vec::new());
         assert!(drain(&mut transcript, DARK_256)
             .iter()
             .all(|append| append.kinds.is_empty()));
@@ -3939,7 +3980,7 @@ mod tests {
             &["header 2", "\u{251c} one", "\u{2514} two", ""],
             &["header 2", "\u{251c} one", "\u{2514} two!", ""],
         ] {
-            transcript.queue_block(rows(block), Vec::new(), Vec::new(), Mode::Dark);
+            transcript.queue_block(rows(block), Vec::new(), Vec::new());
             appends.extend(drain(&mut transcript, DARK_256));
         }
         assert_eq!(
@@ -3976,7 +4017,7 @@ mod tests {
                 kinds.push(DocumentRow::Plain);
                 let mut redraws: Vec<Option<Redraw>> = rows[..=calls]
                     .iter()
-                    .map(|row| Some(Redraw::new(format!("{row} dark"), format!("{row} light"))))
+                    .map(|row| Some(Redraw::new(row)))
                     .collect();
                 redraws.push(None);
                 (rows, kinds, redraws)
@@ -3985,7 +4026,7 @@ mod tests {
         let queue_around = |transcript: &mut Transcript, landed: &mut Vec<Append>, each: bool| {
             transcript.queue_push("before", Role::Plain);
             for (rows, kinds, redraws) in &blocks {
-                transcript.queue_block(rows.clone(), kinds.clone(), redraws.clone(), Mode::Dark);
+                transcript.queue_block(rows.clone(), kinds.clone(), redraws.clone());
                 if each {
                     landed.extend(drain(transcript, DARK_256));
                 }
@@ -4003,14 +4044,13 @@ mod tests {
         assert_eq!(replay(queued.clone()), replay(one_by_one.clone()));
         assert_eq!(
             replay(queued.clone()),
-            // The group's rows as their drawings in the palette they land in.
             [
                 "before",
-                "\u{25cf} 4 tool calls dark",
-                "\u{251c} Ran call 1 dark",
-                "\u{251c} Ran call 2 dark",
-                "\u{251c} Ran call 3 dark",
-                "\u{251c} Ran call 4 dark",
+                "\u{25cf} 4 tool calls",
+                "\u{251c} Ran call 1",
+                "\u{251c} Ran call 2",
+                "\u{251c} Ran call 3",
+                "\u{251c} Ran call 4",
                 "",
                 "after"
             ]
@@ -4046,7 +4086,6 @@ mod tests {
             rows(&["header", "\u{2514} call", ""]),
             Vec::new(),
             Vec::new(),
-            Mode::Dark,
         );
         transcript.queue_push("after", Role::Plain);
         transcript.queue_end_line();
@@ -4057,7 +4096,7 @@ mod tests {
             "a block shared a row with the text around it"
         );
         // Closed by the text: a block queued now is a new one, under it.
-        transcript.queue_block(rows(&["second"]), Vec::new(), Vec::new(), Mode::Dark);
+        transcript.queue_block(rows(&["second"]), Vec::new(), Vec::new());
         let appends = drain(&mut transcript, DARK_256);
         assert_eq!(appends.len(), 1);
         assert_eq!(appends[0].scroll, 1, "the second block rewrote the first");
@@ -4070,16 +4109,16 @@ mod tests {
         // or the next row -- belongs right under what it still has, as
         // upstream's re-render puts it.
         let mut transcript = Transcript::new(40);
-        transcript.queue_block(rows(&["a", "b", "c"]), Vec::new(), Vec::new(), Mode::Dark);
+        transcript.queue_block(rows(&["a", "b", "c"]), Vec::new(), Vec::new());
         let mut appends = drain(&mut transcript, DARK_256);
-        transcript.queue_block(rows(&["a"]), Vec::new(), Vec::new(), Mode::Dark);
+        transcript.queue_block(rows(&["a"]), Vec::new(), Vec::new());
         appends.extend(drain(&mut transcript, DARK_256));
         assert_eq!(appends[1].rows, ["a", "", ""]);
         assert_eq!((appends[1].scroll, appends[1].release), (0, 2));
         assert_eq!(replay(appends), ["a"]);
         assert_eq!(transcript.tail_rows(), 1);
         // And it grows again from the row it kept.
-        transcript.queue_block(rows(&["a", "b"]), Vec::new(), Vec::new(), Mode::Dark);
+        transcript.queue_block(rows(&["a", "b"]), Vec::new(), Vec::new());
         let appends = drain(&mut transcript, DARK_256);
         assert_eq!((appends[0].scroll, appends[0].release), (1, 0));
         assert_eq!(transcript.tail_rows(), 2);
@@ -4097,7 +4136,6 @@ mod tests {
             ],
             Vec::new(),
             Vec::new(),
-            Mode::Dark,
         );
         let written = replay(drain(&mut transcript, DARK_256));
         assert_eq!(
@@ -4117,7 +4155,6 @@ mod tests {
             rows(&["header", "\u{2514} call", ""]),
             Vec::new(),
             Vec::new(),
-            Mode::Dark,
         );
         drain(&mut transcript, DARK_256);
         transcript.resize_unfinished(5);
@@ -4126,7 +4163,6 @@ mod tests {
             rows(&["header", "\u{2514} done", ""]),
             Vec::new(),
             Vec::new(),
-            Mode::Dark,
         );
         let appends = drain(&mut transcript, DARK_256);
         assert_eq!(appends[0].scroll, 0);
@@ -4143,12 +4179,12 @@ mod tests {
         let tall: Vec<String> = (0..MAX_TAIL_ROWS + 10)
             .map(|n| format!("row {n}"))
             .collect();
-        transcript.queue_block(tall.clone(), Vec::new(), Vec::new(), Mode::Dark);
+        transcript.queue_block(tall.clone(), Vec::new(), Vec::new());
         drain(&mut transcript, DARK_256);
         assert_eq!(transcript.tail_rows(), MAX_TAIL_ROWS);
         let mut taller = tall;
         taller.push("one more".to_string());
-        transcript.queue_block(taller, Vec::new(), Vec::new(), Mode::Dark);
+        transcript.queue_block(taller, Vec::new(), Vec::new());
         let appends = drain(&mut transcript, DARK_256);
         assert_eq!(appends[0].scroll, 1);
         assert_eq!(appends[0].rows.len(), MAX_TAIL_ROWS + 1);
@@ -4158,158 +4194,28 @@ mod tests {
         );
     }
 
-    /// A row as a tool group draws it, in `grey`: long enough to be cut at
-    /// ten columns.
-    fn drawn_in(grey: u8) -> String {
-        format!("\u{1b}[38;5;{grey}m\u{2514} Ran something long\u{1b}[0m")
-    }
+    /// A row as a tool group draws it: long enough to be cut at ten columns.
+    const LONG_ROW: &str = "\u{1b}[38;9;2m\u{2514} Ran something long\u{1b}[0m";
 
     #[test]
-    fn a_row_drawn_again_lands_in_the_palette_in_force_with_its_drawings() {
-        // A theme report pays its recolour before the appends of the same
-        // tick (`super::super::event_loop`'s `commit_document`), so a block
-        // queued before a report and landing after it would land in the old
-        // palette with nothing left owed. A row its writer can draw again is
-        // written as it draws it in the palette the block lands in -- light
-        // here, though the rows were drawn dark -- and its drawings go with
-        // it, cut to the width it is written at.
+    fn a_row_that_can_be_found_again_lands_with_its_drawing_cut_as_it_is() {
+        // What finds the row later is what is on the screen: the row cut to
+        // the width it is written at.
         let mut transcript = Transcript::new(10);
         transcript.queue_block(
-            vec![drawn_in(245), String::new()],
+            vec![LONG_ROW.to_string(), String::new()],
             vec![DocumentRow::ToolGroup, DocumentRow::Plain],
-            vec![Some(Redraw::new(drawn_in(245), drawn_in(241))), None],
-            Mode::Dark,
+            vec![Some(Redraw::new(LONG_ROW)), None],
         );
         let appends = drain(&mut transcript, LIGHT_256);
-        assert_eq!(appends[0].rows[0], ellipsized(&drawn_in(241), 10));
-        assert_eq!(
-            appends[0].redraws,
-            vec![
-                Some(Redraw::new(
-                    ellipsized(&drawn_in(245), 10),
-                    ellipsized(&drawn_in(241), 10)
-                )),
-                None
-            ]
-        );
+        let cut = ellipsized(LONG_ROW, 10);
+        assert_eq!(appends[0].rows[0], cut);
+        assert_eq!(appends[0].redraws, vec![Some(Redraw::new(&cut)), None]);
         // A block with no row drawn again records nothing, as with kinds.
-        transcript.queue_block(rows(&["a", "b"]), Vec::new(), vec![None, None], Mode::Dark);
+        transcript.queue_block(rows(&["a", "b"]), Vec::new(), vec![None, None]);
         assert!(drain(&mut transcript, DARK_256)
             .iter()
             .all(|append| append.redraws.is_empty()));
-    }
-
-    #[test]
-    fn a_row_painted_in_the_other_mode_is_written_as_a_report_would_leave_it() {
-        // Each foreground this crate spells -- bold or not -- goes where a
-        // theme report sends that colour on a row of the row's kind; every
-        // other byte stays, a link and a reset included.
-        let link = "\u{1b}]8;id=fx-1;https://example.com\u{1b}\\";
-        let row = format!(
-            "\u{1b}[38;5;252m\u{25aa}\u{1b}[0m\u{1b}[1;38;5;255m Cancelled\u{1b}[0m \
-             \u{1b}[38;5;245mx {link}y\u{1b}[39m \u{1b}[38;5;243m# note\u{1b}[0m"
-        );
-        assert_eq!(
-            recoloured(&row, DocumentRow::ToolStopped, LIGHT_256),
-            format!(
-                "\u{1b}[38;5;238m\u{25aa}\u{1b}[0m\u{1b}[1;38;5;235m Cancelled\u{1b}[0m \
-                 \u{1b}[38;5;247mx {link}y\u{1b}[39m \u{1b}[38;5;243m# note\u{1b}[0m"
-            ),
-            "the token table's pairs, the bold kept, 243 (in no pair) left"
-        );
-        // A direct grey is nobody's: this crate spells every builtin grey
-        // `38;5`, as upstream's builtins are (`theme.zig:75-159@481104fd`).
-        assert_eq!(
-            recoloured(
-                "\u{1b}[38;2;138;138;138m  5s\u{1b}[0m",
-                DocumentRow::Plain,
-                LIGHT_256
-            ),
-            "\u{1b}[38;2;138;138;138m  5s\u{1b}[0m",
-            "a direct grey was taken for one of this crate's"
-        );
-        // Text with no escape, and a stray one, come back as they were.
-        assert_eq!(recoloured("plain", DocumentRow::Plain, LIGHT_256), "plain");
-        assert_eq!(
-            recoloured("a\u{1b}", DocumentRow::Plain, LIGHT_256),
-            "a\u{1b}"
-        );
-    }
-
-    #[test]
-    fn every_palette_sequence_recoloured_as_written_is_what_a_report_leaves_on_the_screen() {
-        // `recoloured` -- each sequence through `recoloured_sequence` -- is
-        // the claim that a row written recoloured is the row a theme report
-        // would leave on the screen (`Grid::retint_document`, cell by cell).
-        // Every sequence the palette spells, painted in either mode, on a row
-        // of every kind, landing in either mode: the cell the report leaves
-        // and the cell the recoloured row is written as hold the same
-        // attributes.
-        use super::super::grid::{Cell, Grid};
-        use super::super::theme::Mode;
-        let geometry = crate::tui::layout::solve(24, 80, 1).expect("a band");
-        let kinds = [
-            DocumentRow::Plain,
-            DocumentRow::ToolGroup,
-            DocumentRow::ToolStopped,
-            DocumentRow::Answer,
-            DocumentRow::Code,
-            DocumentRow::Table,
-        ];
-        let attributes = |grid: &Grid| match grid.cell(1, 1) {
-            Some(Cell::Lead { sgr, .. }) => sgr.reopen(),
-            _ => panic!("no cell where the row was placed"),
-        };
-        let (mut checked, mut moved) = (0, 0);
-        for painted_in in [Mode::Dark, Mode::Light] {
-            let painted = Palette { mode: painted_in };
-            let sequences = [
-                ("divider", painted.divider().to_string()),
-                ("hint", painted.hint().to_string()),
-                ("notice", painted.notice().to_string()),
-                ("activity", painted.activity().to_string()),
-                ("statusline", painted.statusline().to_string()),
-                ("dim", painted.dim().to_string()),
-                ("warning", painted.warning().to_string()),
-                ("tool_output", painted.tool_output().to_string()),
-                ("notice_label", painted.notice_label().to_string()),
-                ("notice_heading", painted.notice_heading().to_string()),
-                ("notice_topic", painted.notice_topic().to_string()),
-                ("diff", painted.diff().to_string()),
-                ("answer", painted.answer().to_string()),
-                ("danger", painted.danger().to_string()),
-                ("strong", painted.strong().to_string()),
-                ("reverse", painted.reverse().to_string()),
-                ("bold", painted.bold().to_string()),
-                ("selected", painted.selected()),
-                ("subtitle", painted.subtitle().to_string()),
-                ("reset", painted.reset().to_string()),
-            ];
-            for (name, sequence) in &sequences {
-                let row = format!("{sequence}x{}", painted.reset());
-                for kind in kinds {
-                    for landing in [Mode::Dark, Mode::Light] {
-                        let palette = Palette { mode: landing };
-                        let mut screen = Grid::blank(1, geometry.cols);
-                        screen.place_row(1, &row, &geometry);
-                        screen.set_kind(1, kind);
-                        moved += screen.retint_document(1, &palette, &geometry);
-                        let mut written = Grid::blank(1, geometry.cols);
-                        written.place_row(1, &recoloured(&row, kind, palette), &geometry);
-                        assert_eq!(
-                            attributes(&written),
-                            attributes(&screen),
-                            "{name} painted {painted_in:?}, on a {kind:?} \
-                             row, landing {landing:?}"
-                        );
-                        checked += 1;
-                    }
-                }
-            }
-        }
-        assert_eq!(checked, 2 * 20 * 6 * 2);
-        // The rule did move cells, so the agreement is not two no-ops.
-        assert!(moved > 0, "no report moved any cell");
     }
 
     #[test]
@@ -4321,27 +4227,21 @@ mod tests {
             .map(|n| format!("row {n}"))
             .collect();
         let redraws = |rows: &[String]| -> Vec<Option<Redraw>> {
-            rows.iter()
-                .map(|row| Some(Redraw::new(format!("{row} dark"), format!("{row} light"))))
-                .collect()
+            rows.iter().map(|row| Some(Redraw::new(row))).collect()
         };
-        transcript.queue_block(tall.clone(), Vec::new(), redraws(&tall), Mode::Dark);
+        transcript.queue_block(tall.clone(), Vec::new(), redraws(&tall));
         drain(&mut transcript, DARK_256);
         let mut taller = tall;
         taller.push("one more".to_string());
-        transcript.queue_block(taller.clone(), Vec::new(), redraws(&taller), Mode::Dark);
+        transcript.queue_block(taller.clone(), Vec::new(), redraws(&taller));
         let appends = drain(&mut transcript, LIGHT_256);
-        assert_eq!(appends[0].rows[0], "row 10 light");
+        assert_eq!(appends[0].rows[0], "row 10");
         assert_eq!(appends[0].rows.len(), appends[0].redraws.len());
         for (row, redraw) in appends[0].rows.iter().zip(&appends[0].redraws) {
             let redraw = redraw.as_ref().expect("every row is drawn again");
-            assert_eq!(redraw.drawn(super::super::theme::Mode::Light), row);
+            assert_eq!(redraw.drawn(), row);
         }
     }
-
-    /// What a notice's label is painted in on the dark palette, literal: the
-    /// outcome grey (`theme.zig:86-88`).
-    const LABEL_DARK: &str = "\u{1b}[38;5;252m";
 
     #[test]
     fn a_notice_head_puts_the_glyph_on_its_first_row_and_two_columns_on_the_rest() {
@@ -4371,15 +4271,16 @@ mod tests {
             1,
             "the notice's line was written more than once: {appends:?}"
         );
+        let label = Slot::Red.tag();
         assert_eq!(
             screen(&appends),
             vec![
                 format!(
-                    "{LABEL_DARK}\u{1b}[1m\u{2717} {RESET}{LABEL_DARK}command:{RESET}\
-                     {NOTICE_DARK} Unknown{RESET}"
+                    "{label}\u{1b}[1m\u{2717} {RESET}{label}command:{RESET}\
+                     {NOTICE} Unknown{RESET}"
                 ),
-                format!("  {NOTICE_DARK}command. Try /{RESET}"),
-                format!("  {NOTICE_DARK}help.{RESET}"),
+                format!("  {NOTICE}command. Try /{RESET}"),
+                format!("  {NOTICE}help.{RESET}"),
             ]
         );
     }
@@ -4433,8 +4334,8 @@ mod tests {
         assert_eq!(
             rows,
             vec![
-                format!("  {NOTICE_DARK}xxxx{RESET}"),
-                format!("  {NOTICE_DARK}y{RESET}")
+                format!("  {NOTICE}xxxx{RESET}"),
+                format!("  {NOTICE}y{RESET}")
             ]
         );
     }
@@ -4502,12 +4403,7 @@ mod tests {
         let long = format!("a{}tail", "\u{301}".repeat(64 * 1024));
         let mut transcript = Transcript::new(40);
         for header in ["header 1", "header 2", "header 3"] {
-            transcript.queue_block(
-                rows(&[header, long.as_str(), ""]),
-                Vec::new(),
-                Vec::new(),
-                Mode::Dark,
-            );
+            transcript.queue_block(rows(&[header, long.as_str(), ""]), Vec::new(), Vec::new());
             let appends = drain(&mut transcript, DARK_256);
             assert!(
                 appends.iter().any(|append| append.rows.contains(&long)),
@@ -4538,37 +4434,33 @@ mod tests {
 
     #[test]
     fn a_block_with_three_long_rows_drawn_again_cuts_none_of_them_again() {
-        // GRID-ROW-COST (opus, T-U4 round 3, SHOULD 5): a call's row is cut in
-        // the mode it is written in and in each mode its drawing is kept for
-        // (`Redraw::map`), two long rows a call -- so a group holding three
-        // such calls asks for six, and five were kept: every later write of
-        // the block cut some of them again, each a read of the whole row.
-        let long = |k: usize, mode: &str| format!("{k}a{}tail {mode}", "\u{301}".repeat(64 * 1024));
+        // GRID-ROW-COST (opus, T-U4 round 3, SHOULD 5): a call's row is cut
+        // where it is written and where its drawing is kept (`Redraw::map`),
+        // and a later write of the block cuts neither again: each cut is a
+        // read of the whole row.
+        let long = |k: usize| format!("{k}a{}tail", "\u{301}".repeat(64 * 1024));
         let block = |extra: &[&str]| {
-            let mut rows: Vec<String> = (0..3).map(|k| long(k, "dark")).collect();
+            let mut rows: Vec<String> = (0..3).map(long).collect();
             rows.extend(extra.iter().map(|row| row.to_string()));
             let redraws: Vec<Option<Redraw>> = (0..3)
-                .map(|k| Some(Redraw::new(long(k, "dark"), long(k, "light"))))
+                .map(|k| Some(Redraw::new(&long(k))))
                 .chain(extra.iter().map(|_| None))
                 .collect();
             (rows, redraws)
         };
         let mut transcript = Transcript::new(40);
         let (rows, redraws) = block(&[""]);
-        transcript.queue_block(rows, Vec::new(), redraws, Mode::Dark);
+        transcript.queue_block(rows, Vec::new(), redraws);
         drain(&mut transcript, DARK_256);
         let first = transcript.cut_long.get();
-        assert_eq!(
-            first, 6,
-            "three rows, each drawn in two modes, cut once each"
-        );
+        assert_eq!(first, 3, "three rows, cut once each");
         for extra in [
             &["read a", ""][..],
             &["read a", "read b", ""],
             &["read a", "read b", "read c", ""],
         ] {
             let (rows, redraws) = block(extra);
-            transcript.queue_block(rows, Vec::new(), redraws, Mode::Dark);
+            transcript.queue_block(rows, Vec::new(), redraws);
             drain(&mut transcript, DARK_256);
         }
         assert_eq!(
@@ -4588,7 +4480,7 @@ mod tests {
         let mut transcript = Transcript::new(40);
         for written in [&["A", "B"][..], &["C"], &["C"], &["A"]] {
             let rows: Vec<String> = written.iter().map(|name| long(name)).collect();
-            transcript.queue_block(rows, Vec::new(), Vec::new(), Mode::Dark);
+            transcript.queue_block(rows, Vec::new(), Vec::new());
             drain(&mut transcript, DARK_256);
         }
         assert_eq!(transcript.cut_long.get(), 4, "A, B, C, and A again");

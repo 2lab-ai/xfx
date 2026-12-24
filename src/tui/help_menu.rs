@@ -32,12 +32,10 @@
 //! a category rather than a command, so a tab with nothing on it is shown and
 //! says `Commands 0` -- upstream's `Agents` tab is one too.
 //!
-//! The filter is upstream's (`helpCatalogSpecMatches`, `:457-473`): the
-//! composer split at whitespace, and every word a case-insensitive substring of
-//! the name, an alias, the summary or the category. Upstream also searches a
-//! `help_entry` (`/model <id-or-query>`); xfx's registry has no such field and
-//! its summaries carry what argument grammar it has (`/model <id>`), so the
-//! words that would have found a command there mostly find it here too.
+//! The filter is upstream's (`helpCatalogSpecMatch`,
+//! `command_specs.zig:1381-1400@v0.0.21`): the search against the name and each
+//! alias, and against the words of the help entry, the summary and the category.
+//! The entry is not drawn, so a command can be found by an argument it takes.
 
 use crate::interactive::{SlashSpec, SLASH_CATEGORIES, SLASH_REGISTRY};
 
@@ -510,7 +508,7 @@ fn found(spec: &SlashSpec, query: &str) -> Option<super::fuzzy_match::Match> {
     use super::fuzzy_match::{of, Field};
     let mut fields = vec![Field::name(spec.name)];
     fields.extend(spec.aliases.iter().map(|s| Field::name(*s)));
-    fields.extend([Field::text(spec.summary), Field::text(spec.category)]);
+    fields.extend([spec.help_entry, spec.summary, spec.category].map(Field::text));
     of(query, &fields)
 }
 
@@ -546,6 +544,7 @@ pub(crate) fn names_exactly(text: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tui::theme::Drawn as _;
 
     use crate::interactive::Slash;
 
@@ -602,9 +601,11 @@ mod tests {
             command: Slash::Help,
             name,
             aliases: &[],
+            help_entry: name,
             summary: "a summary",
             category: "General",
             has_args: false,
+            requires_args: false,
         }
     }
 
@@ -724,7 +725,7 @@ mod tests {
         // `Commands 7` and the twelve tabs are exactly 120 cells, so upstream's
         // own rule (`<= width`) shows all of them.
         let menu = HelpMenu::open("");
-        let row = menu.header(7, 120, PALETTE);
+        let row = menu.header(7, 120, PALETTE).drawn();
         let mut expected = format!("{BRIGHT}Commands 7{RESET}  {BRIGHT}[All]{RESET}");
         for label in SLASH_CATEGORIES {
             expected.push_str(&format!("  {DIM}{label}{RESET}"));
@@ -737,7 +738,7 @@ mod tests {
 
     #[test]
     fn a_narrow_header_packs_a_prefix_and_an_ellipsis_and_keeps_the_active_tab() {
-        let all = HelpMenu::open("").header(7, 80, PALETTE);
+        let all = HelpMenu::open("").header(7, 80, PALETTE).drawn();
         assert_eq!(
             plain(&all),
             "Commands 7  [All]  General  Session  Account  Model  Appearance  Security  \u{2026}"
@@ -749,7 +750,9 @@ mod tests {
         assert!(cells(&all) <= 80);
         // The active tab past the prefix comes after the ellipsis, bracketed
         // and bright.
-        let product = on_tab(SLASH_CATEGORIES.len()).header(0, 80, PALETTE);
+        let product = on_tab(SLASH_CATEGORIES.len())
+            .header(0, 80, PALETTE)
+            .drawn();
         assert_eq!(
             plain(&product),
             "Commands 0  All  General  Session  Account  Model  Appearance  \u{2026}  [Product]"
@@ -767,12 +770,22 @@ mod tests {
         let found = |query: &str| names(&HelpMenu::open(query));
         // The category label, the summary and the name are all searched.
         assert_eq!(found("general"), in_category("General"));
-        // `/status` by its summary's "session ID" (`commands.zig:455@481104fd`).
+        // `/status` by its summary's "session ID", `/statusline` by the
+        // argument its entry names.
         assert_eq!(
             found("SESSION"),
             [
-                "/status", "/new", "/reset", "/resume", "/rename", "/fork", "/goal", "/undo",
-                "/copy", "/compact"
+                "/status",
+                "/new",
+                "/reset",
+                "/resume",
+                "/rename",
+                "/fork",
+                "/goal",
+                "/undo",
+                "/copy",
+                "/compact",
+                "/statusline"
             ]
         );
         // `/clear` by its summary's "processes", as upstream's `ses` finds it
@@ -780,8 +793,18 @@ mod tests {
         assert_eq!(
             found("ses"),
             [
-                "/clear", "/status", "/new", "/reset", "/resume", "/rename", "/fork", "/goal",
-                "/undo", "/copy", "/compact"
+                "/clear",
+                "/status",
+                "/new",
+                "/reset",
+                "/resume",
+                "/rename",
+                "/fork",
+                "/goal",
+                "/undo",
+                "/copy",
+                "/compact",
+                "/statusline"
             ]
         );
         assert_eq!(found("/version"), ["/version"]);
@@ -792,9 +815,12 @@ mod tests {
         assert_eq!(found("session fresh"), ["/new", "/compact"]);
         assert_eq!(found("  fresh \t session "), ["/new", "/compact"]);
         assert_eq!(found("fresh session start"), ["/new"]);
-        // `/provider`'s alias finds it as `/exit` finds `/quit`; its summary
-        // is upstream's now and names no provider of xfx's.
-        assert_eq!(found("setup"), ["/provider"]);
+        // An argument its entry names finds a command that says it nowhere
+        // else, and one no command takes finds none.
+        assert_eq!(found("llmux"), ["/provider"]);
+        assert_eq!(found("reject"), ["/mcp"]);
+        assert_eq!(found("max"), Vec::<&str>::new());
+        assert_eq!(found("setup"), Vec::<&str>::new());
         // `/usage`'s v0.0.16 summary, "show your provider's usage and spend"
         // (`commands.zig:454@481104fd`), has the word too.
         assert_eq!(found("provider"), ["/provider", "/usage"]);
@@ -815,7 +841,7 @@ mod tests {
             2 + visible,
             "only as tall as what it lists, up to upstream's cap"
         );
-        let rows = menu.rows(120, menu.height(40, 0), PALETTE);
+        let rows = menu.rows(120, menu.height(40, 0), PALETTE).drawn();
         assert_eq!(rows.len(), 2 + visible);
         assert_eq!(rows[1], "", "the blank row under the header");
         // The marked row: name and summary bright, each closed, the spaces
@@ -873,21 +899,24 @@ mod tests {
         assert_eq!(visible, 3);
         // Up from the first command is the last, with the window at the end.
         assert!(menu.step(false, visible));
-        let rows = menu.rows(120, 5, PALETTE);
+        let rows = menu.rows(120, 5, PALETTE).drawn();
         assert_eq!(shown(&rows), ["/c27", "/c28", "/the-widest-name"]);
         assert!(rows[4].starts_with(&format!("  {BRIGHT}")), "{rows:?}");
         // Down from the last is the first, and the window goes with it.
         assert!(menu.step(true, visible));
-        let rows = menu.rows(120, 5, PALETTE);
+        let rows = menu.rows(120, 5, PALETTE).drawn();
         assert_eq!(shown(&rows), ["/c00", "/c01", "/c02"]);
         assert!(rows[2].starts_with(&format!("  {BRIGHT}")), "{rows:?}");
         // The window scrolls only at its edge: three Downs, then one Up.
         for _ in 0..3 {
             assert!(menu.step(true, visible));
         }
-        assert_eq!(shown(&menu.rows(120, 5, PALETTE)), ["/c01", "/c02", "/c03"]);
+        assert_eq!(
+            shown(&menu.rows(120, 5, PALETTE).drawn()),
+            ["/c01", "/c02", "/c03"]
+        );
         assert!(menu.step(false, visible));
-        let rows = menu.rows(120, 5, PALETTE);
+        let rows = menu.rows(120, 5, PALETTE).drawn();
         assert_eq!(shown(&rows), ["/c01", "/c02", "/c03"]);
         assert!(rows[3].starts_with(&format!("  {BRIGHT}")), "{rows:?}");
         // The live registry wraps the same way: up from the first is the last
@@ -918,7 +947,7 @@ mod tests {
         let mut agents = on_tab(9);
         assert_eq!(agents.category, Some(8));
         assert_eq!(agents.height(40, 0), 3);
-        let rows = agents.rows(120, 3, PALETTE);
+        let rows = agents.rows(120, 3, PALETTE).drawn();
         assert!(plain(&rows[0]).starts_with("Commands 0  All"), "{rows:?}");
         assert!(plain(&rows[0]).contains("[Agents]"), "{rows:?}");
         assert_eq!(rows[1], "");
@@ -929,7 +958,7 @@ mod tests {
         // And a search that finds nothing is the same row.
         let none = HelpMenu::open("sessionzz");
         assert_eq!(
-            none.rows(120, none.height(40, 0), PALETTE)[2],
+            none.rows(120, none.height(40, 0), PALETTE).drawn()[2],
             format!("{DIM}No commands found.{RESET}")
         );
     }
@@ -982,7 +1011,7 @@ mod tests {
         // Two rows or fewer: no header, the commands themselves.
         let menu = HelpMenu::open("");
         assert_eq!(menu.height(12, 0), 2);
-        let rows = menu.rows(80, 2, PALETTE);
+        let rows = menu.rows(80, 2, PALETTE).drawn();
         assert!(rows[0].starts_with(&format!("  {BRIGHT}/help")), "{rows:?}");
         assert!(plain(&rows[1]).starts_with("  /clear"), "{rows:?}");
     }

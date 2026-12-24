@@ -290,7 +290,7 @@ mod tests {
 
     #[test]
     fn work_that_ran_no_turn_rings_nothing() {
-        // `/model`, `/setup` and a catalog load end with the turn's own event.
+        // `/model`, `/provider` and a catalog load end with the turn's own event.
         let mut sound = loud();
         sound.turn_ended(false);
         sound.presented();

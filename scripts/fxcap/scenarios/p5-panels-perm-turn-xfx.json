@@ -1,4 +1,4 @@
 [
- {"tool":{"name":"terminal","input":{"action":"exec","command":"echo hi"}}},
+ {"tool":{"name":"terminal","input":{"action":"exec","command":"echo hi", "yield_time_ms": 30000}}},
  {"delayMs":100,"chunks":["Ran ","it."]}
 ]

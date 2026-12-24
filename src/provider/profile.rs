@@ -316,8 +316,14 @@ fn set_preferences(document: &mut Map<String, Value>, preferences: &[(&[&str], V
         let (last, parents) = key_path
             .split_last()
             .expect("every key path was checked above");
+        // The status line under the name this file has it by.
+        let renamed = document.contains_key(crate::config::STATUS_LINE_ALIAS);
         let mut object = &mut *document;
         for key in parents {
+            let key = match *key {
+                crate::config::STATUS_LINE_KEY if renamed => &crate::config::STATUS_LINE_ALIAS,
+                _ => key,
+            };
             let slot = object
                 .entry((*key).to_string())
                 .or_insert_with(|| Value::Object(Map::new()));
@@ -480,8 +486,8 @@ pub(crate) fn lock_private(path: &Path, deadline: std::time::Duration) -> io::Re
 /// will still decide it for a fresh session, or nothing when none will.
 ///
 /// Upstream's `reportUserSettingsCommit` with its caller's announcement
-/// already made (`session_commands.zig:27-85`): the benign `saved to user
-/// settings (scope=user)` is dropped, and what is kept is the suffix
+/// already made (`session_commands.zig:27-85`): the benign `saved to global
+/// settings (scope=global)` is dropped, and what is kept is the suffix
 /// `appendShadowedUserSource` adds for a field whose resolved source is not
 /// the user's own file (`:225-236`) -- `fresh sessions here use
 /// higher-precedence <field>=<source>`. `source` is where the value a fresh
@@ -504,7 +510,7 @@ pub fn saved_but_any_shadowed(fields: &[(&str, crate::config::SettingSource)]) -
         .collect();
     (!shadowed.is_empty()).then(|| {
         format!(
-            "saved to user settings (scope=user); fresh sessions here use \
+            "saved to global settings (scope=global); fresh sessions here use \
              higher-precedence {}",
             shadowed.join(", ")
         )
@@ -1141,6 +1147,34 @@ mod tests {
     }
 
     #[test]
+    fn a_status_line_item_is_written_under_the_name_the_file_has() {
+        // The newer name wins on reading, so an item written under the older
+        // one beside it would be saved and never seen.
+        let dir = crate::profile_home::temp_home();
+        let path = dir.path().join("settings.json");
+        for (seed, wanted) in [
+            (
+                json!({"status_line": {"context": false}}),
+                json!({"status_line": {"context": false, "session": true}}),
+            ),
+            (
+                json!({"statusLine": {"context": false}}),
+                json!({"statusLine": {"context": false, "session": true}}),
+            ),
+            (
+                json!({"status_line": {}, "statusLine": {"context": false}}),
+                json!({"status_line": {"session": true}, "statusLine": {"context": false}}),
+            ),
+        ] {
+            fs::write(&path, seed.to_string()).expect("seed");
+            write_preference(&path, &["statusLine", "session"], json!(true)).expect("write");
+            let written = fs::read_to_string(&path).expect("read");
+            let written: Value = serde_json::from_str(&written).expect("json");
+            assert_eq!(written, wanted);
+        }
+    }
+
+    #[test]
     fn a_preference_write_keeps_every_key_in_the_order_the_file_had_it() {
         // A permission table is read last-match-wins in document order
         // (`crate::permission::rules::RuleSet::decide`), so a write of any
@@ -1422,14 +1456,14 @@ mod tests {
         assert_eq!(
             saved_but_shadowed("permission_mode", SettingSource::ProcessOverride).as_deref(),
             Some(
-                "saved to user settings (scope=user); fresh sessions here use \
+                "saved to global settings (scope=global); fresh sessions here use \
                  higher-precedence permission_mode=process_override"
             )
         );
         assert_eq!(
             saved_but_shadowed("model", SettingSource::UserWorkspace).as_deref(),
             Some(
-                "saved to user settings (scope=user); fresh sessions here use \
+                "saved to global settings (scope=global); fresh sessions here use \
                  higher-precedence model=user_workspace"
             )
         );
@@ -1446,7 +1480,7 @@ mod tests {
             ])
             .as_deref(),
             Some(
-                "saved to user settings (scope=user); fresh sessions here use \
+                "saved to global settings (scope=global); fresh sessions here use \
                  higher-precedence model=process_override, ultrafast_mode=user_workspace"
             )
         );

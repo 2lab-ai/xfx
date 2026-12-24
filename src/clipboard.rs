@@ -1081,17 +1081,15 @@ mod tests {
                  echo $$ > \"${0%/*}/hung\"\nexec sleep 30",
             );
             assert!(tool.clipboard().copy(""));
-            let soon = tool
-                .clipboard()
-                .waiting(std::time::Duration::from_millis(500));
             // More than a pipe holds, so the write is what waits; and a tool
             // that has it all and does not exit.
             for text in ["x".repeat(1 << 20), "x".to_string()] {
-                let began = std::time::Instant::now();
-                assert!(!soon.copy(&text), "{} bytes", text.len());
-                let took = began.elapsed();
-                assert!(took < std::time::Duration::from_secs(25), "{took:?}");
-                let pid = tool.hung().expect("the tool said who it is");
+                let pid = hung_within(&tool, |clipboard| {
+                    let began = std::time::Instant::now();
+                    assert!(!clipboard.copy(&text), "{} bytes", text.len());
+                    let took = began.elapsed();
+                    assert!(took < std::time::Duration::from_secs(25), "{took:?}");
+                });
                 until(|| !FakeTool::alive(pid));
                 let _ = std::fs::remove_file(tool.path("hung"));
             }
@@ -1179,14 +1177,12 @@ mod tests {
                  echo $$ > \"${0%/*}/hung\"\necho text\nexec sleep 30",
             );
             assert_eq!(text(&tool), Ok(None));
-            let soon = tool
-                .clipboard()
-                .waiting(std::time::Duration::from_millis(500));
-            assert_eq!(
-                soon.read_text_until(&Default::default()).err(),
-                Some(TextReadError::TimedOut)
-            );
-            let pid = tool.hung().expect("the tool said who it is");
+            let pid = hung_within(&tool, |clipboard| {
+                assert_eq!(
+                    clipboard.read_text_until(&Default::default()).err(),
+                    Some(TextReadError::TimedOut)
+                );
+            });
             until(|| !FakeTool::alive(pid));
 
             // A tool's own child writes it, which goes with the tool.
@@ -1360,6 +1356,22 @@ mod tests {
             if let Some(pid) = pid {
                 assert!(!FakeTool::alive(pid), "the tool outlived its deadline");
             }
+        }
+
+        /// Has `tool` hang under a deadline, and gives its process id. A machine
+        /// so loaded that the tool is killed before it has said who it is does
+        /// it again under a longer one.
+        fn hung_within(tool: &FakeTool, hang: impl Fn(super::super::Clipboard)) -> i32 {
+            for wait in [500, 2_000, 10_000] {
+                hang(
+                    tool.clipboard()
+                        .waiting(std::time::Duration::from_millis(wait)),
+                );
+                if let Some(pid) = tool.hung() {
+                    return pid;
+                }
+            }
+            panic!("the tool never said who it is");
         }
 
         /// Waits, up to a minute, until `ready` says so: a fresh fake tool is

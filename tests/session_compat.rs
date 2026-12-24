@@ -629,7 +629,7 @@ fn continuing_a_session_the_preview_wrote_in_the_tui_appends_only_frames_the_pre
         let mut session = Session::spawn_without_taking_the_terminal(&pty, command);
         session.wait_for("session resumed:");
         session.type_bytes(b"one more question\r");
-        session.wait_for("MARKER-TUI-TURN");
+        session.wait_for_answer("MARKER-TUI-TURN");
         // The turn's conclusion is on disk before the band shows it ended,
         // but not before its answer: wait for the log to say so.
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
@@ -722,7 +722,7 @@ fn a_session_the_tui_starts_holds_its_early_settings_in_frames_the_preview_reads
         "a choice before the first prompt wrote a session"
     );
     session.type_bytes(b"first prompt please\r");
-    session.wait_for("MARKER-EARLY-PREFS");
+    session.wait_for_answer("MARKER-EARLY-PREFS");
     let id = {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
         loop {
@@ -818,7 +818,11 @@ fn forking_a_session_the_preview_wrote_leaves_it_as_the_preview_left_it() {
             .count();
         let source = xfx::session::SessionId::parse(id).expect("an id");
         let fork = store
-            .fork(&source, turns, preview.workspace_of(id))
+            .fork(
+                &source,
+                xfx::session::ForkAt::Before(turns),
+                preview.workspace_of(id),
+            )
             .unwrap_or_else(|err| panic!("{id}: {err}"));
         let fork_id = fork.id().to_string();
         drop(fork);

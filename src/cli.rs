@@ -422,7 +422,7 @@ struct Reach {
     // `--add-dir` (`vercel-labs/fx@580a0c5d src/core/cli/cli_surface.zig:391-415`).
     // Not a global one, because it only means something for a turn --
     // `status` and `doctor` read no files.
-    /// Let this turn's read tools also read PATH (repeatable)
+    /// Let this run's file tools use PATH as they use the workspace (repeatable)
     #[arg(long = "add-dir", value_name = "PATH", action = ArgAction::Append)]
     add_dir: Vec<PathBuf>,
     // The two mode flags are `conflicts_with` rather than an enum-valued

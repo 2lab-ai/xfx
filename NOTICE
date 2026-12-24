@@ -1,8 +1,11 @@
 xfx
 Copyright 2026 2lab.ai
 
-No fx source is bundled in this product. What follows is attribution for the
-upstream work xfx was specified from, not a notice of included software.
+No fx source code is bundled in this product. The colour values of the four
+themes it ships (geist, breadbin, dotmatrix and beige) are fx's, Copyright 2025
+Vercel, Inc., reused under the Apache License, Version 2.0; UPSTREAM.md says
+where they are. The rest of what follows is attribution for the upstream work
+xfx was specified from, not a notice of included software.
 
 xfx is an unofficial, independent Rust reimplementation of part of fx
 (https://github.com/vercel-labs/fx), Copyright 2025 Vercel, Inc., licensed

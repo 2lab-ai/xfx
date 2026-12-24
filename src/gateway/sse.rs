@@ -28,10 +28,10 @@ use serde_json::{Map, Value};
 
 use super::{CancelToken, DeltaSink, Trouble};
 use crate::gateway::protocol::{
-    Billing, Completion, FinishReason, ServiceTier, ToolCall, Usage, MALFORMED_CALL,
+    Billing, Completion, FinishReason, Served, ServiceTier, ToolCall, Usage, MALFORMED_CALL,
 };
 use crate::provider::Wire;
-use crate::secret::{error_detail, Json, Secret};
+use crate::secret::{error_detail, without_foreign_keys, Json, Secret};
 
 /// The largest single SSE event xfx will buffer, in bytes.
 pub const MAX_EVENT_BYTES: usize = 32 * 1024 * 1024;
@@ -192,6 +192,8 @@ pub struct SseReader {
     billing: Option<Billing>,
     /// The tier the finish event confirms ([`Completion::service_tier`]).
     service_tier: Option<ServiceTier>,
+    /// The provider the finish event says answered ([`Served::by`]).
+    served_by: Option<String>,
     complete: bool,
     /// Bytes counted against [`MAX_COMPLETION_BYTES`]: text plus tool arguments.
     accumulated: usize,
@@ -228,6 +230,7 @@ impl SseReader {
             generation_invalid: false,
             billing: None,
             service_tier: None,
+            served_by: None,
             complete: false,
             accumulated: 0,
             cancel,
@@ -330,6 +333,7 @@ impl SseReader {
             return Err(err);
         }
 
+        let generation = self.generation_id.filter(|_| !self.generation_invalid);
         match self.finish_reason {
             Some(finish_reason) => Ok(Completion {
                 text: self.text,
@@ -348,15 +352,20 @@ impl SseReader {
                 // is no bill: the bill upstream asked the Gateway for later
                 // (`.deferred`) is asked for by nobody since the ledger was
                 // retired (US-U5, `a41fc2d4`).
-                billing: match (self.billing, self.generation_id) {
-                    _ if self.generation_invalid => None,
+                billing: match (self.billing, &generation) {
                     (Some(billing), Some(id)) => Some(Billing {
-                        generation_id: Some(id),
+                        generation_id: Some(id.clone()),
                         ..billing
                     }),
                     (_, None) | (None, Some(_)) => None,
                 },
                 service_tier: self.service_tier,
+                served: (self.served_by.is_some() || generation.is_some()).then(|| {
+                    Box::new(Served {
+                        by: self.served_by,
+                        generation,
+                    })
+                }),
             }),
             // The provider said why it failed, so report that rather than the
             // generic truncation.
@@ -588,6 +597,7 @@ impl SseReader {
 
         self.usage = parse_usage(event);
         self.service_tier = parse_service_tier(event);
+        self.served_by = parse_served_by(event);
         self.billing = match self.stamp {
             Stamp::Read(at_ms) => parse_billing(event, at_ms),
             Stamp::Unseen | Stamp::Unreadable => None,
@@ -684,6 +694,23 @@ fn parse_service_tier(event: &Map<String, Value>) -> Option<ServiceTier> {
         .get("providerMetadata")
         .or_else(|| event.get("provider_metadata"))?;
     ServiceTier::parse(metadata.get("gateway")?.get("serviceTier")?.as_str()?)
+}
+
+/// The provider the finish event's routing says answered
+/// (`parseSseResolvedProvider`, `client.zig` at v0.0.21): a slug of printable
+/// characters, or nothing.
+fn parse_served_by(event: &Map<String, Value>) -> Option<String> {
+    let routing = event
+        .get("providerMetadata")?
+        .get("gateway")?
+        .get("routing")?;
+    let provider = routing
+        .get("finalProvider")
+        .or_else(|| routing.get("resolvedProvider"))?
+        .as_str()?;
+    let slug = (1..=128).contains(&provider.len())
+        && provider.bytes().all(|byte| (0x21..=0x7e).contains(&byte));
+    slug.then(|| provider.to_string())
 }
 
 /// What the response's `response-metadata` events said about when it was
@@ -935,9 +962,10 @@ fn failure_detail(event: &Map<String, Value>, token: &str) -> Option<String> {
     }
     let text = error.as_str().or_else(|| error.get("message")?.as_str());
     if let Some(text) = text.filter(|text| !text.is_empty()) {
-        return Some(error_detail(text, token));
+        return Some(without_foreign_keys(error_detail(text, token)));
     }
-    Some(error_detail(&Secret(error.to_string()).0, token))
+    let whole = Secret(error.to_string());
+    Some(without_foreign_keys(error_detail(&whole.0, token)))
 }
 
 /// Token totals, when the provider reported readable ones
@@ -1008,6 +1036,37 @@ mod tests {
         format!(
             "data: {metadata}\n\ndata: {{\"type\":\"text-delta\",\"id\":\"t\",\"delta\":\"x\"}}\n\ndata: {event}\n\n"
         )
+    }
+
+    #[test]
+    fn who_answered_is_the_provider_the_routing_ended_on_or_nothing() {
+        for (routing, by) in [
+            (json!({ "finalProvider": "bedrock" }), Some("bedrock")),
+            (
+                json!({ "resolvedProvider": "anthropic" }),
+                Some("anthropic"),
+            ),
+            (json!({}), None),
+            (json!({ "finalProvider": 7 }), None),
+            (json!({ "finalProvider": "" }), None),
+            // Its place on the screen is one word's.
+            (json!({ "finalProvider": "a b" }), None),
+            (json!({ "finalProvider": "a\u{1b}[2J" }), None),
+            (json!({ "finalProvider": "x".repeat(129) }), None),
+        ] {
+            let finish = json!({ "providerMetadata": { "gateway": {
+                "routing": routing.clone(),
+                "generationId": "gen_01JABCDEFGHJKMNPQRSTVWXYZ1"
+            } } });
+            let (completion, _) = decode(&billed(json!({ "type": "response-metadata" }), finish));
+            let served = completion.expect("a finish").served.expect("its id");
+            assert_eq!(served.by.as_deref(), by, "{routing}");
+            // Its id is the answer's own, billed or not.
+            assert_eq!(
+                served.generation.as_deref(),
+                Some("gen_01JABCDEFGHJKMNPQRSTVWXYZ1")
+            );
+        }
     }
 
     #[test]

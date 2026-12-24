@@ -1,0 +1,29 @@
+# What a change looks like under a theme that colours a diff (fx v0.0.21): the
+# review of an edit, its row once applied, and Ctrl+O's own drawing of it. The
+# words of a question are another unit's, so these pairs are read by colour.
+fx: gateway approvals-fx.json
+xfx: gateway approvals-xfx.json
+work approvals-ws
+fx: seed approvals-fx-settings.json
+fx: env FX_PERMISSION_MODE=ask
+xfx: env XFX_PERMISSION_MODE=ask
+wait 3
+type /theme geist
+key Enter
+until shown theme: geist
+until gone theme: geist
+type edit the files
+key Enter
+wait 3
+snap edit
+key Enter
+wait 2.5
+snap write
+key C-c
+wait 2.5
+key Escape
+wait 2.5
+snap ended
+key C-o
+wait 1
+snap ctrlo

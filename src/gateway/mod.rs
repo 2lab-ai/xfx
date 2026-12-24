@@ -697,8 +697,11 @@ impl fmt::Display for ProviderError {
                 if let Some(delay) = retry_after {
                     write!(f, " (retry after {}s)", delay.as_secs())?;
                 }
-                if !body.is_empty() {
-                    write!(f, ": {body}")?;
+                // The provider's message, not the JSON it came in.
+                let said = refusal_words(*status, body);
+                let said = said.trim_start_matches(&format!("HTTP {status}"));
+                if !said.is_empty() {
+                    write!(f, ": {}", said.trim_start_matches([' ', '\u{b7}', ':']))?;
                 }
                 Ok(())
             }
@@ -1195,6 +1198,7 @@ pub(crate) async fn read_bounded(response: reqwest::Response, limit: usize, toke
             body = format!("{}[redacted]", &partial.0[..at]);
         }
     }
+    let mut body = crate::secret::without_foreign_keys(body);
     body.truncate(body.floor_char_boundary(limit.min(body.len())));
     body
 }
@@ -1252,6 +1256,35 @@ pub(crate) fn larger_than(limit: usize) -> String {
 mod tests {
     use super::*;
     use protocol::{Message, ToolChoice};
+
+    #[test]
+    fn a_refused_request_is_said_in_the_providers_words_and_not_in_its_json() {
+        for (body, said) in [
+            ("", "the Gateway returned HTTP 400"),
+            ("busy", "the Gateway returned HTTP 400: busy"),
+            (
+                r#"{"error":{"message":"Synthetic bad request"}}"#,
+                "the Gateway returned HTTP 400: Synthetic bad request",
+            ),
+            (
+                r#"{"error":{"type":"invalid_request","message":"too long"}}"#,
+                "the Gateway returned HTTP 400: invalid_request: too long",
+            ),
+            (
+                r#"{"detail":1}"#,
+                r#"the Gateway returned HTTP 400: {"detail":1}"#,
+            ),
+        ] {
+            let err = ProviderError::Status {
+                subject: "the Gateway",
+                status: 400,
+                body: body.to_string(),
+                retryable: false,
+                retry_after: None,
+            };
+            assert_eq!(err.to_string(), said);
+        }
+    }
 
     #[test]
     fn the_default_endpoint_is_used_when_nothing_overrides_it() {

@@ -19,10 +19,9 @@ const SPACES: [char; 2] = [' ', '\t'];
 
 /// `statusline_arg_completions`' words (`command_specs.zig:750-754`).
 const STATUSLINE: &[&str] = &["context", "session", "workspace"];
-/// `notifications_arg_completions`' (`:756-760`). `max` is fx's and not xfx's
-/// (`docs/parity.md`'s `/sound` row): listed as fx lists it, refused as xfx
-/// refuses it.
-const SOUND: &[&str] = &["on", "off", "max"];
+/// `notifications_arg_completions`' (`:756-760`) less `max`, which xfx has not
+/// (`docs/parity.md`'s `/sound` row).
+const SOUND: &[&str] = &["on", "off"];
 /// `permissions_arg_completions`' (`:762-769`).
 const PERMISSIONS: &[&str] = &["ask", "auto", "remember", "revoke", "full-access", "reset"];
 /// `workspace_arg_completions`' (`:771-776`).
@@ -31,18 +30,17 @@ const WORKSPACE: &[&str] = &["list", "add", "remove", "clear"];
 /// `:692-703`).
 const WORKSPACE_SPACED: &[&str] = &["add", "remove"];
 /// `allowlist_action_completions`' (`:778-785`).
-const ALLOWLIST: &[&str] = &["view", "add", "remove", "reset", "local", "user"];
+const ALLOWLIST: &[&str] = &["view", "add", "remove", "reset", "workspace", "global"];
 /// `allowlist_view_completions`' (`:787-791`).
-const ALLOWLIST_VIEW: &[&str] = &["effective", "local", "user"];
+const ALLOWLIST_VIEW: &[&str] = &["effective", "workspace", "global"];
 /// `allowlist_scoped_action_suffixes` (`:793-797`).
 const ALLOWLIST_SCOPED: &[&str] = &["add", "remove", "reset"];
 /// `allowlist_add_kind_completions`' and `_remove_kind_` (`:799-811`).
 const ALLOWLIST_KINDS: &[&str] = &["command", "tool", "url", "web-fetch-domain"];
 /// `allowlist_reset_scope_completions`' (`:813-819`).
 const ALLOWLIST_RESET: &[&str] = &["commands", "tools", "urls", "web-fetch-domains", "all"];
-/// `allowlist_add_tool_completions`' and `_remove_tool_` (`:821-841`):
-/// `install_skill` and `subagent` are fx's tools and not xfx's, listed as fx
-/// lists them and refused as xfx refuses them.
+/// `allowlist_add_tool_completions`' and `_remove_tool_` (`:821-841`), less
+/// `install_skill` and `subagent`, fx's tools and not xfx's.
 const ALLOWLIST_TOOLS: &[&str] = &[
     "read_file",
     "write_file",
@@ -50,8 +48,6 @@ const ALLOWLIST_TOOLS: &[&str] = &[
     "glob_files",
     "grep_files",
     "skill",
-    "install_skill",
-    "subagent",
 ];
 
 /// One table's rows for one draft.
@@ -111,14 +107,17 @@ pub(crate) fn of(prefix: &str) -> Option<List<'_>> {
     })
 }
 
-/// Whether fx hangs an argument list under `prefix` -- `/mcp`, or one of the
-/// five tables' commands, then a space or a tab (`argCompletionAnchor` not
+/// Whether fx hangs an argument list under `prefix` -- `/mcp`, `/theme`, or one
+/// of the five tables' commands, then a space or a tab (`argCompletionAnchor` not
 /// zero, `command_specs.zig:636-644@481104fd`): such a line lists its
 /// argument and never the skills (`mixedSlashCompletionCount`,
 /// `src/ui/footer/picker_presentation.zig:1170-1175`), and so opens no slash
 /// menu ([`super::picker::query_of`]).
 pub(crate) fn anchored(prefix: &str) -> bool {
-    argument(prefix, "/mcp").is_some() || of(prefix).is_some()
+    ["/mcp", super::mcp_args::THEME]
+        .into_iter()
+        .any(|command| argument(prefix, command).is_some())
+        || of(prefix).is_some()
 }
 
 /// What follows `command` in `prefix` past a space or a tab, its leading
@@ -143,8 +142,8 @@ fn split(query: &str) -> (&str, Option<&str>) {
 }
 
 /// `/allowlist `'s table for what follows `head` -- the command (`top`), or
-/// past `local ` or `user ` its scope too, which has no `view` and no scopes of
-/// its own (`allowlistArgCompletionState` and
+/// past `workspace ` or `global ` its scope too, which has no `view` and no
+/// scopes of its own (`allowlistArgCompletionState` and
 /// `scopedAllowlistArgCompletionState`, `command_specs.zig:1042-1204`; the
 /// anchor, `:1206-1249`, is the head's length in every arm).
 fn allowlist(head: String, query: &str, top: bool) -> List<'_> {
@@ -157,7 +156,10 @@ fn allowlist(head: String, query: &str, top: bool) -> List<'_> {
     if top && is("view") {
         return list(head + "view ", ALLOWLIST_VIEW, &[], rest);
     }
-    if let Some(scope) = ["local", "user"].into_iter().find(|scope| top && is(scope)) {
+    if let Some(scope) = ["workspace", "global"]
+        .into_iter()
+        .find(|scope| top && is(scope))
+    {
         return allowlist(format!("{head}{scope} "), rest, false);
     }
     if let Some(verb) = ["add", "remove"].into_iter().find(|verb| is(verb)) {
@@ -213,7 +215,6 @@ mod tests {
         assert_eq!(labels("/statusline ").0, STATUSLINE);
         assert_eq!(labels("/statusline s"), (vec!["session".into()], 12));
         assert_eq!(labels("/sound of").0, ["off"]);
-        assert_eq!(labels("/sound ma").0, ["max"]);
         assert_eq!(labels("/sound ").1, "/sound ".len());
         assert_eq!(labels("/permissions ").0, PERMISSIONS);
         assert_eq!(labels("/permissions RE").0, ["remember", "revoke", "reset"]);
@@ -244,12 +245,12 @@ mod tests {
         assert_eq!(labels("/allowlist reset c").0, ["commands"]);
         assert_eq!(labels("/allowlist reset web-").0, ["web-fetch-domains"]);
         assert_eq!(labels("/allowlist view ").0, ALLOWLIST_VIEW);
-        assert_eq!(labels("/allowlist local ").0, ALLOWLIST_SCOPED);
+        assert_eq!(labels("/allowlist workspace ").0, ALLOWLIST_SCOPED);
         assert_eq!(
-            labels("/allowlist user add tool g"),
-            (vec!["glob_files".into(), "grep_files".into()], 25)
+            labels("/allowlist global add tool g"),
+            (vec!["glob_files".into(), "grep_files".into()], 27)
         );
-        assert_eq!(labels("/allowlist local reset ").0, ALLOWLIST_RESET);
+        assert_eq!(labels("/allowlist workspace reset ").0, ALLOWLIST_RESET);
         // The words ignore case and the blanks between them; the head is fx's
         // spelling, so the rows hang where fx's do.
         assert_eq!(
@@ -260,13 +261,35 @@ mod tests {
         // keeps the line from the slash menu.
         for nothing in [
             "/allowlist bogus x",
-            "/allowlist local bogus x",
+            "/allowlist workspace bogus x",
             "/allowlist add command git status",
             "/allowlist view effective x",
         ] {
             assert!(labels(nothing).0.is_empty(), "{nothing:?}");
         }
         assert_eq!(labels("/allowlist bogus x").1, "/allowlist ".len());
+    }
+
+    #[test]
+    fn every_word_a_table_offers_is_one_its_command_takes() {
+        use crate::permission::allowlist::Request;
+        let known = |name: &str| crate::tools::ADVERTISED_TOOLS.contains(&name);
+        let takes = |line: &str| !matches!(Request::parse(line, known), Request::Usage(_));
+        for word in SOUND {
+            assert!(crate::sound::Request::parse(word).is_some(), "{word}");
+        }
+        for word in STATUSLINE {
+            assert!(crate::config::StatusLineItem::parse(word).is_some());
+        }
+        for word in ALLOWLIST_VIEW {
+            assert!(takes(&format!("view {word}")), "{word}");
+        }
+        for word in ALLOWLIST_RESET {
+            assert!(takes(&format!("global reset {word}")), "{word}");
+        }
+        for word in ALLOWLIST_TOOLS {
+            assert!(takes(&format!("workspace add tool {word}")), "{word}");
+        }
     }
 
     #[test]
@@ -286,8 +309,8 @@ mod tests {
         for more in [
             "/allowlist ",
             "/allowlist add ",
-            "/allowlist user ",
-            "/allowlist local remove ",
+            "/allowlist global ",
+            "/allowlist workspace remove ",
         ] {
             assert!(spaced(more).iter().all(|(_, more)| *more), "{more:?}");
         }

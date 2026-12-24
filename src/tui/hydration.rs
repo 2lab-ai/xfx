@@ -29,7 +29,8 @@ use std::collections::HashMap;
 
 use crate::agent::TurnError;
 use crate::session::{
-    DurableState, HistoryTurn, LineCounts, SteerSource, TerminalReason, ToolEnding, TurnStep,
+    CallEnd, DurableState, HistoryTurn, LineCounts, ModelCall, SteerSource, TerminalReason,
+    ToolEnding, TurnStep,
 };
 use crate::tools::question::{decode_answers, SavedAnswer, ASK_USER_QUESTION};
 use crate::tools::row::{reason, End};
@@ -110,7 +111,7 @@ pub(crate) struct HydratedTurn {
     pub(crate) started_at_ms: i64,
     pub(crate) concluded_at_ms: Option<i64>,
     /// What the full transcript shows of each call that the screen does not:
-    /// its arguments and its whole result
+    /// its arguments, its whole result and when that came
     /// ([`super::full_transcript::details_of`]).
     pub(crate) details: Vec<(String, super::full_transcript::Detail)>,
     /// Each image the prompt sent, by its number and the file the log says it
@@ -148,12 +149,18 @@ pub(crate) enum HydratedStep {
     /// replay writes the batch's resolutions from the document
     /// (`writeAnsweredQuestionResult`, `app_session_runtime.zig:4589-4607@481104fd`),
     /// the rows the panel left when it was answered.
-    Answered(Vec<SavedAnswer>),
+    Answered {
+        id: String,
+        answers: Vec<SavedAnswer>,
+    },
     /// One that came back with anything else -- a refusal, a declined batch,
     /// a document that does not decode -- which upstream's replay sends down
     /// its generic path (`:4210-4335`) to the completed row `● Asked`
     /// (capture `fx-p5-question-resume-40x120-resumed`).
-    Asked,
+    Asked { id: String },
+    /// A request to the model, where a live turn made it: the one that wrote
+    /// a step's text under that text, and those that failed before it above.
+    Called(Box<ModelCall>),
     /// What the user said at an approval, as the live amendment row says it.
     Feedback(String),
     /// A prompt the person sent into the turn, as its card was written when
@@ -256,7 +263,9 @@ fn turn(turn: &HistoryTurn) -> HydratedTurn {
     // closed. A step with no question writes its starts together, as before:
     // a group drawn whole is the same group.
     let mut held: Vec<HydratedStep> = Vec::new();
-    for step in &turn.steps {
+    for (index, step) in turn.steps.iter().enumerate() {
+        let (before, after) = calls_at(turn, index);
+        steps.extend(before);
         match step {
             TurnStep::Assistant {
                 text, tool_calls, ..
@@ -267,12 +276,14 @@ fn turn(turn: &HistoryTurn) -> HydratedTurn {
                     .filter(|call| answered.contains_key(call.id.as_str()))
                     .collect();
                 if !tool_calls.is_empty() && came_back.is_empty() {
+                    steps.extend(after);
                     continue;
                 }
                 let text = turn.shown(text);
                 if !text.is_empty() {
                     steps.push(HydratedStep::Text(text.to_string()));
                 }
+                steps.extend(after);
                 let asks = came_back
                     .iter()
                     .any(|call| call.name == ASK_USER_QUESTION.name());
@@ -347,9 +358,10 @@ fn turn(turn: &HistoryTurn) -> HydratedTurn {
                 // (`docs/parity.md`'s adaptation (7)), so the screen shows
                 // what upstream's shows for the same refusal.
                 if tool == ASK_USER_QUESTION.name() {
+                    let id = call_id.clone();
                     steps.push(match ok.then(|| decode_answers(output)).flatten() {
-                        Some(answers) => HydratedStep::Answered(answers),
-                        None => HydratedStep::Asked,
+                        Some(answers) => HydratedStep::Answered { id, answers },
+                        None => HydratedStep::Asked { id },
                     });
                     continue;
                 }
@@ -381,6 +393,8 @@ fn turn(turn: &HistoryTurn) -> HydratedTurn {
     // A start whose result the log does not hold where it should: written as
     // a step without a question writes it, rather than dropped.
     steps.append(&mut held);
+    let (before, after) = calls_at(turn, turn.steps.len());
+    steps.extend(before.chain(after));
     let ending = match &turn.outcome {
         Some(outcome) if outcome.is_left() => Ending::Unconcluded,
         Some(crate::session::TurnConclusion::Final { .. }) => {
@@ -428,7 +442,7 @@ fn turn(turn: &HistoryTurn) -> HydratedTurn {
         ending,
         started_at_ms: turn.timing.started_at_ms,
         concluded_at_ms: turn.timing.concluded_at_ms,
-        details: super::full_transcript::details_of(&turn.steps),
+        details: super::full_transcript::details_of(&turn.steps, &turn.seqs.steps_at_ms),
         images: turn
             .images
             .iter()
@@ -440,6 +454,42 @@ fn turn(turn: &HistoryTurn) -> HydratedTurn {
             })
             .collect(),
     }
+}
+
+/// The requests made ahead of the turn's step `step`, split at the text of that
+/// step (`stepModelCalls`, `full_transcript_metadata.zig`, `vercel-labs/fx`
+/// v0.0.21): under it the last one that showed text -- an attempt's text gives
+/// way only to a later one's -- and what came after that. With none that did,
+/// the last, unless it failed and so wrote nothing. Ahead of a step that is not
+/// an answer they all come before it.
+fn calls_at(
+    turn: &HistoryTurn,
+    step: usize,
+) -> (
+    impl Iterator<Item = HydratedStep>,
+    impl Iterator<Item = HydratedStep>,
+) {
+    let own: Vec<&ModelCall> = turn
+        .seqs
+        .calls
+        .iter()
+        .filter(|(before, _)| *before == step)
+        .map(|(_, call)| call)
+        .collect();
+    let wrote = own.iter().rposition(|call| call.showed_text).or_else(|| {
+        let failed = |call: &&ModelCall| matches!(call.end, CallEnd::Failed { .. });
+        let last = own.last().filter(|call| !failed(call))?;
+        (!last.notes).then(|| own.len() - 1)
+    });
+    let answers = matches!(turn.steps.get(step), Some(TurnStep::Assistant { .. }));
+    let split = wrote.filter(|_| answers).unwrap_or(own.len());
+    let step = |call: &&ModelCall| HydratedStep::Called(Box::new((*call).clone()));
+    let (before, after) = own.split_at(split);
+    let (before, after): (Vec<_>, Vec<_>) = (
+        before.iter().map(step).collect(),
+        after.iter().map(step).collect(),
+    );
+    (before.into_iter(), after.into_iter())
 }
 
 /// The row's outcome, from what the log recorded of it.
@@ -720,8 +770,9 @@ mod tests {
                 HydratedStep::Text(text) => text.clone(),
                 HydratedStep::ToolStart { id, .. } => format!("start {id}"),
                 HydratedStep::ToolResult { id, .. } => format!("result {id}"),
-                HydratedStep::Answered(answers) => format!("answered {}", answers.len()),
-                HydratedStep::Asked => "asked".to_string(),
+                HydratedStep::Answered { answers, .. } => format!("answered {}", answers.len()),
+                HydratedStep::Asked { .. } => "asked".to_string(),
+                HydratedStep::Called(call) => format!("called {}", call.model),
                 HydratedStep::Feedback(text) | HydratedStep::Steer(text) => text.clone(),
             })
             .collect()
@@ -771,7 +822,7 @@ mod tests {
             ],
             TurnTiming::default(),
         );
-        let HydratedStep::Answered(answers) = &super::turn(&turn).steps[0] else {
+        let HydratedStep::Answered { answers, .. } = &super::turn(&turn).steps[0] else {
             panic!("not answered");
         };
         assert_eq!(answers[1].question, "Q 2?");
@@ -1101,8 +1152,9 @@ mod tests {
                 HydratedStep::Text(text) => text.clone(),
                 HydratedStep::ToolStart { id, .. } => format!("start {id}"),
                 HydratedStep::ToolResult { id, .. } => format!("result {id}"),
-                HydratedStep::Answered(answers) => format!("answered {}", answers.len()),
-                HydratedStep::Asked => "asked".to_string(),
+                HydratedStep::Answered { answers, .. } => format!("answered {}", answers.len()),
+                HydratedStep::Asked { .. } => "asked".to_string(),
+                HydratedStep::Called(call) => format!("called {}", call.model),
                 HydratedStep::Feedback(text) | HydratedStep::Steer(text) => text.clone(),
             })
             .collect();

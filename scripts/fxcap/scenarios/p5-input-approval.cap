@@ -3,7 +3,9 @@
 fx: env FX_AUTO_UPGRADE=0
 fx: env FX_PERMISSION_MODE=ask
 fx: seed p5-input-ask-settings.json
-gateway p5-input-approval-turns.json
+fx: gateway p5-input-approval-turns.json
+xfx: gateway p5-input-approval-xfx.json
+xfx: env XFX_PERMISSION_MODE=ask
 work p5-input-approval-ws
 wait 4
 type run it

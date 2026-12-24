@@ -1,0 +1,24 @@
+# What /rename makes of a title in quotes, of an empty pair, of the title the
+# session has already, and of one that is not printable (fx v0.0.21).
+gateway resume-turns.json
+wait 2
+type /rename "Quoted title"
+wait 0.5
+key Enter
+wait 1
+snap quoted
+type /rename Quoted title
+wait 0.5
+key Enter
+wait 1
+snap again
+type /rename 'open only
+wait 0.5
+key Enter
+wait 1
+snap open-quote
+type /rename ""
+wait 0.5
+key Enter
+wait 1
+snap empty-pair

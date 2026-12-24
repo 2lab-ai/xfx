@@ -1728,6 +1728,7 @@ fn calls_step(calls: Vec<ToolCall>) -> ScriptedStep {
             wire: Wire::VercelGateway,
             billing: None,
             service_tier: None,
+            served: None,
         },
     }
 }
@@ -1745,6 +1746,7 @@ fn final_step(text: &str) -> ScriptedStep {
             wire: Wire::VercelGateway,
             billing: None,
             service_tier: None,
+            served: None,
         },
     }
 }
@@ -2169,6 +2171,8 @@ impl TurnJournal for RecordingJournal {
 
     fn presented(&mut self, _call_id: &str, _tool: &str, _text: &str) {}
 
+    fn called(&mut self, _call: &xfx::session::ModelCall) {}
+
     fn attach_images(&mut self, _images: &[xfx::image::Image]) -> Option<std::path::PathBuf> {
         None
     }
@@ -2199,6 +2203,8 @@ impl TurnJournal for ChangeJournal {
     }
 
     fn presented(&mut self, _call_id: &str, _tool: &str, _text: &str) {}
+
+    fn called(&mut self, _call: &xfx::session::ModelCall) {}
 
     fn attach_images(&mut self, _images: &[xfx::image::Image]) -> Option<std::path::PathBuf> {
         None
@@ -4322,6 +4328,7 @@ async fn a_turn_records_its_totals_and_none_of_the_usage_ledger() {
             output_tokens: Some(3100),
             turn_output_tokens: Some(3100),
             counted: None,
+            call: None,
         }
     );
     assert_eq!(
@@ -4358,6 +4365,7 @@ async fn a_turn_that_failed_after_a_request_still_writes_its_summary_frame() {
         output_tokens,
         turn_output_tokens,
         counted: None,
+        call: None,
     } = usage_frame(&journal)
     else {
         unreachable!()
@@ -4396,6 +4404,7 @@ async fn a_turn_that_failed_after_a_request_still_writes_its_summary_frame() {
             output_tokens: None,
             turn_output_tokens: Some(_),
             counted: None,
+            call: None,
         }
     ));
 }
@@ -4435,6 +4444,7 @@ async fn a_turn_whose_only_request_was_lost_after_it_was_sent_writes_its_frame()
                 output_tokens: None,
                 turn_output_tokens: Some(3),
                 counted: None,
+                call: None,
             },
             "broken={broken}"
         );
@@ -4498,6 +4508,7 @@ async fn a_request_a_steer_cut_off_makes_a_refused_turns_frame_due() {
             output_tokens: None,
             turn_output_tokens: Some(_),
             counted: None,
+            call: None,
         }
     ));
 }

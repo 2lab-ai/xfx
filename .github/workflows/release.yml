@@ -161,8 +161,22 @@ jobs:
         run: |
           set -euo pipefail
           tag="${GITHUB_REF_NAME}"
+          # What changed, from the changelog's own section for this version. A
+          # tag that has none stops here, before anything is public.
+          notes="${RUNNER_TEMP}/notes.md"
+          awk -v head="## [${tag#v}]" '
+            index($0, head) == 1 { on = 1; next }
+            on && /^## \[/ { exit }
+            on { print }
+          ' CHANGELOG.md >"$notes"
+          grep -q '[^[:space:]]' "$notes" || { echo "CHANGELOG.md has no section for ${tag#v}" >&2; exit 1; }
+          {
+            echo
+            echo "---"
+            echo "Install with \`brew install 2lab-ai/tap/xfx\`, or verify a download against SHA256SUMS. xfx is an unofficial Rust port of [fx](https://github.com/vercel-labs/fx), not affiliated with or endorsed by Vercel."
+          } >>"$notes"
           gh release create "$tag" \
             --repo "${GITHUB_REPOSITORY}" \
             --title "$tag" \
-            --notes "Unofficial, experimental Rust port of vercel-labs/fx. See CHANGELOG.md for what changed and docs/parity.md for what is and is not implemented. Verify a download against SHA256SUMS." \
+            --notes-file "$notes" \
             artifacts/*.tar.gz artifacts/*.tar.gz.sha256 artifacts/SHA256SUMS

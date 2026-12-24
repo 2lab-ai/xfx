@@ -63,14 +63,14 @@ pub(crate) struct Geometry {
     /// The blank row under the activity row: one, or none on a screen too short
     /// for it.
     pub(crate) activity_padding: u16,
-    /// The blank row at the band's top, over a panel that has taken the
-    /// composer's rows, when the document does not end on one of its own:
-    /// one, or none ([`Geometry::gapped`]).
+    /// The blank row over a turn's activity row, or over a panel that has taken
+    /// the composer's rows, when what is above it does not end on one of its
+    /// own: one, or none ([`Geometry::gapped`]).
     pub(crate) gap: u16,
-    /// The rows at the band's top that show a submitted prompt's newest card
-    /// rows, the blank row under them included, for the one frame before the
-    /// card itself is written ([`Geometry::previewed`]): none at any other
-    /// time.
+    /// The rows at the band's top that stand where rows of the document will:
+    /// a submitted prompt's newest card rows, the blank row under them
+    /// included, for the one frame before the card itself is written, and the
+    /// line the model is still writing ([`Geometry::previewed`]).
     pub(crate) preview: u16,
     /// How many rows the menu or question occupies, and `0` when there is none.
     ///
@@ -105,7 +105,8 @@ impl Geometry {
     /// that clears the composer, before the card is written
     /// (`PendingCardPaintContext`, `src/core/app/app_render_runtime.zig:
     /// 168-207@481104fd`) -- in place of any it had: `0` takes them away.
-    /// `None` when they would leave no document row.
+    /// `None` when they would leave no document row. Asked of a band that has
+    /// its gap ([`Self::gapped`]), which takes any preview away.
     pub(crate) fn previewed(&self, rows: u16) -> Option<Geometry> {
         let anchored = self.floated(u32::MAX);
         let top = anchored.activity.unwrap_or(anchored.input_first);
@@ -139,9 +140,10 @@ impl Geometry {
     /// a boundary gap after a user tail"). Closing the panel gives the row
     /// back with the panel's.
     ///
-    /// Only on a band with no turn's row: a running turn's activity takes the
-    /// branch above the idle gap (`.thinking`, `:369-385`), whose gap above
-    /// the row is the document's here (`ACTIVITY_PADDING`). And only on a
+    /// A running turn's activity takes the branch above the idle gap
+    /// (`.thinking`, `:369-385`) and has a blank row over it as well. What a
+    /// block of the document ends on is that row; an answer still being
+    /// written has not ended, so the band adds it there too. And only on a
     /// screen with a document row left beside it: upstream solves the footer
     /// first and gives the gap only the rows it leaves
     /// (`available_rows >= footer_height +| min_body_rows +| idle_gap`,
@@ -149,14 +151,27 @@ impl Geometry {
     pub(crate) fn gapped(&self, document_ends_blank: bool) -> Geometry {
         let anchored = self.floated(u32::MAX);
         let top = anchored.activity.unwrap_or(anchored.input_first);
-        let owed =
-            !document_ends_blank && anchored.input_rows() == 0 && anchored.activity.is_none();
-        let gap = u16::from(owed && top > 2);
+        let under = anchored.activity.is_some() || anchored.input_rows() == 0;
+        let gap = u16::from(!document_ends_blank && under && top > 2);
         Geometry {
             gap,
-            content_bottom: top.saturating_sub(gap + anchored.preview + 1).max(1),
+            preview: 0,
+            content_bottom: top.saturating_sub(gap + 1).max(1),
             ..anchored
         }
+    }
+
+    /// The rows that are the footer's: the band but for what stands at its top
+    /// in the document's place ([`Self::previewed`]).
+    pub(crate) fn footer(&self) -> std::ops::RangeInclusive<u16> {
+        self.band_top() + self.preview..=self.hint
+    }
+
+    /// The most rows [`Self::previewed`] has room for.
+    pub(crate) fn preview_room(&self) -> u16 {
+        let anchored = self.floated(u32::MAX);
+        let top = anchored.activity.unwrap_or(anchored.input_first);
+        top.saturating_sub(anchored.gap + 2)
     }
 
     /// The panel's first row, or the bottom rule when there is no panel.
@@ -395,6 +410,8 @@ mod tests {
         assert_eq!(previewed.previewed(1), band.previewed(1));
         assert_eq!(previewed.previewed(0), Some(band));
         // Never the screen's last document row.
+        assert_eq!(band.preview_room(), band.content_bottom - 1);
+        assert_eq!(previewed.preview_room(), band.preview_room());
         assert_eq!(band.previewed(band.content_bottom), None);
         assert!(band.previewed(band.content_bottom - 1).is_some());
     }
@@ -589,15 +606,23 @@ mod tests {
         assert_eq!(modal.gapped(true), modal);
         assert_eq!(gapped.gapped(true), modal);
         assert_eq!(gapped.gapped(false), gapped, "asked twice, grew twice");
-        // Only over a panel that took the composer's rows, and only with no
-        // turn's row: a composer, a menu under one and a running turn keep
-        // their own gaps.
+        // Only over a panel that took the composer's rows or a turn's row: a
+        // composer and a menu under one keep their own gaps.
         let composer = solve(24, 80, 1).expect("a band");
         assert_eq!(composer.gapped(false), composer);
         let menu = solve_band(24, 80, 1, false, 8).expect("a menu under the composer");
         assert_eq!(menu.gapped(false), menu);
-        let working = solve_band(24, 80, 0, true, 8).expect("a question in a turn");
-        assert_eq!(working.gapped(false), working);
+        for input in [0, 1] {
+            let working = solve_band(24, 80, input, true, 8).expect("a turn's row");
+            assert_eq!(working.gapped(true), working);
+            let gapped = working.gapped(false);
+            assert_eq!(gapped.band_top(), working.band_top() - 1);
+            // What is previewed goes above the blank row.
+            let previewed = gapped.previewed(2).expect("two rows");
+            assert_eq!((previewed.gap, previewed.preview), (1, 2));
+            assert_eq!(previewed.band_top(), gapped.band_top() - 2);
+            assert_eq!(previewed.content_bottom, gapped.content_bottom - 2);
+        }
     }
 
     #[test]

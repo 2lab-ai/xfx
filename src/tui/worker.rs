@@ -109,7 +109,7 @@ use crate::provider::model::{
 use crate::provider::setup::{setup_transaction, SetupProblem};
 use crate::provider::{Bundle, ProviderId};
 use crate::session::store::left::stopped_turn;
-use crate::session::{Elsewhere, SessionEvent, SessionId, SessionStore, WritableSession};
+use crate::session::{Elsewhere, ForkAt, SessionEvent, SessionId, SessionStore, WritableSession};
 use crate::workspace::access::{self as workspace_access, WorkspaceAccess};
 use crate::workspace::{AccessScope, ProjectContext};
 
@@ -711,6 +711,16 @@ impl WorkHandle {
     /// checked its half of the gate; the desk checks the rest.
     pub(crate) fn ask_title(&self, excerpt: &str) -> bool {
         self.titles.ask(excerpt)
+    }
+
+    /// A `/rename` with no title ([`super::titles::TitleDesk::ask_again`]).
+    pub(crate) fn ask_rename(&self) -> super::titles::Start {
+        self.titles.ask_again()
+    }
+
+    /// A `/rename` with one: it is the title, whatever a model answers now.
+    pub(crate) fn title_typed(&self) {
+        self.titles.forget_renaming();
     }
 
     /// The conversation the band shows was let go of -- `/new`, `/clear`,
@@ -1470,11 +1480,10 @@ impl Resumption {
         let scope = conversation_scope(config).map_err(io::Error::other)?;
         let store = open_store(config)?;
         // No home, nothing to continue: upstream's launch asks for its store
-        // as required when it resumes and stops at `HomeNotSet`
-        // (`initializePersistence`, `app_session_runtime.zig:1443-1445@481104fd`),
-        // which it prints as `fx: HomeNotSet`.
+        // as required when it resumes and stops without one
+        // (`initializePersistence`, `app_session_runtime.zig:1218-1232@1790ba8e6`).
         if store.is_unsaved() {
-            return Err(io::Error::other(HOME_NOT_SET));
+            return Err(io::Error::other(crate::app::HOME_NOT_SET));
         }
         match store.resume(selector, &config.workspace_root) {
             Ok(resumed) => Ok(Opened::Session(Box::new(Self {
@@ -1639,10 +1648,6 @@ pub(crate) fn unauthenticated(config: &RuntimeConfig) -> Option<ProviderId> {
     (!crate::provider::credential_ready(config.provider, config)).then_some(config.provider)
 }
 
-/// Why `xfx --resume` opened nothing with no usable `HOME`: upstream's error
-/// name, as its launch prints it.
-const HOME_NOT_SET: &str = "HomeNotSet";
-
 /// Opens the session store this session records into: the profile's, or --
 /// with no usable `HOME` (`crate::config::home_dir`) -- one that records in
 /// memory and writes nowhere ([`SessionStore::unsaved`]), as upstream runs a
@@ -1737,7 +1742,7 @@ struct Runtime {
     /// force ([`Runtime::request_options`]).
     settings: crate::provider::effort::TurnSettings,
     /// Where the conversation's last reply is published for `/copy`
-    /// ([`Runtime::publish_reply`]).
+    /// ([`Runtime::publish_replies`]).
     replies: Replies,
     /// Where `/status` reads this runtime from ([`StatusBoard`]), written by
     /// [`Runtime::publish`] and by nothing else.
@@ -2182,7 +2187,7 @@ impl Runtime {
     /// The profile write is here, on this thread, rather than on the UI's: it
     /// stages a file, syncs it, renames it and syncs the directory, which is
     /// disk latency the thread holding the terminal must not wait on -- the
-    /// reason `/setup` writes from here too. A write that fails leaves the
+    /// reason `/provider` writes from here too. A write that fails leaves the
     /// change applied and says so, in upstream's words
     /// (`reportUserSettingsFailure`, `session_commands.zig:110-133`).
     fn change_permissions(&mut self, change: Change) -> Option<super::notice::Notice> {
@@ -2224,24 +2229,36 @@ impl Runtime {
             .map_err(|err| err.to_string())
     }
 
-    /// Where a title is asked from now: the Gateway with its key, or nobody
-    /// (`sessionTitleModel`, `vercel-labs/fx@c1db9191 src/main.zig:471-475`:
-    /// the Gateway names a title model, a configured provider -- llmux's
-    /// place here -- names none), at the endpoint every turn goes to
-    /// (`Bundle::select`).
+    /// Where a title is asked from now, and of which model
+    /// ([`super::titles::TitleModel`]), or nobody: a Gateway with no key, and a
+    /// provider the settings name wrongly.
     ///
     /// Nobody for an unsaved session: upstream titles only the session it
     /// saves, and with no store it has none, so no prompt excerpt goes to a
     /// title model (`activeSessionId(app) orelse return`,
     /// `maybeStartSessionTitleGeneration`,
     /// `src/core/app/app_session_runtime.zig:3036@481104fd`).
-    fn title_asker(&self) -> Option<(crate::gateway::Endpoint, crate::config::Credential)> {
-        if self.store.is_unsaved() {
+    fn title_asker(&self) -> Option<super::titles::TitleModel> {
+        use super::titles::TitleModel;
+        if self.store.is_unsaved() || self.config.provider_rejected.is_some() {
             return None;
         }
-        let credential = gateway_credential(&self.config)?.clone();
-        let endpoint = crate::gateway::Endpoint::from_process().ok()?;
-        Some((endpoint, credential))
+        match self.config.provider {
+            // At the endpoint every turn goes to (`Bundle::select`).
+            ProviderId::Gateway => Some(TitleModel::Gateway(
+                crate::gateway::Endpoint::from_process().ok()?,
+                gateway_credential(&self.config)?.clone(),
+            )),
+            ProviderId::Llmux => {
+                let url = self.config.llmux_url.as_deref()?;
+                let row = self.selector.entry(self.model());
+                Some(TitleModel::Llmux {
+                    endpoint: crate::llmux::endpoint(url, crate::llmux::URL_KEY).ok()?,
+                    model: self.model().to_string(),
+                    effort: row.and_then(|row| row.efforts.first().cloned()),
+                })
+            }
+        }
     }
 
     /// Drops a title that came back for a conversation not yet opened, now
@@ -2370,7 +2387,8 @@ impl Runtime {
         Some(title.to_string())
     }
 
-    /// Publishes what `/copy` would copy from the conversation as it stands.
+    /// Publishes what `/copy` would copy from the conversation as it stands,
+    /// and the newest messages a `/rename` with no title names it from.
     ///
     /// Read out of the session log's own state ([`replies`]) rather than
     /// out of the stream the UI was shown, because that stream has been made
@@ -2382,6 +2400,14 @@ impl Runtime {
             None => Vec::new(),
         };
         self.replies.publish(&said);
+        self.titles
+            .publish_recent(self.conversation.as_ref().and_then(|conversation| {
+                let turns = &conversation.recorder.state().turns;
+                Some((
+                    self.conversation_lineage?,
+                    super::titles::recent_excerpt(turns)?,
+                ))
+            }));
     }
 
     fn apply_goal(
@@ -2668,20 +2694,15 @@ impl Runtime {
     }
 
     /// What a `/fork` can start before (`openForkMenu` and `forkPoints`,
-    /// `vercel-labs/fx@481104fd src/core/app/app_session_runtime.zig:2072-2096`,
-    /// `src/core/session/session_adapter.zig:2388-2416`): each turn of the
-    /// conversation that ended -- finished or stopped -- with what was typed
-    /// for it, oldest first, as upstream takes one point per `assistant` or
-    /// `interrupted` turn.
+    /// `app_session_runtime.zig`, `session_adapter.zig` v0.0.21): each turn of
+    /// the conversation with what was typed for it, oldest first. No turn runs
+    /// while this is asked, so one with no end is one its process left, which
+    /// is over as a stopped one is.
     ///
-    /// Only where the store would make the fork: before turn `n`, turn `n - 1`
-    /// has to have ended too (`SessionStore::fork`, which refuses a kept turn
-    /// that has not), so a turn after one whose conclusion never reached the
-    /// log is not offered -- the menu does not list a fork that would only
-    /// fail. No conversation is nothing asked yet: no point, which is
-    /// upstream's `nothing to fork yet` at launch. A log that stopped taking
-    /// what it was given is not what the screen shows, and is upstream's
-    /// `/fork needs a saved session` ([`ForkPoints::Unsaved`]).
+    /// No conversation is nothing asked yet: no point, which is upstream's
+    /// `nothing to fork yet` at launch. A log that stopped taking what it was
+    /// given is not what the screen shows, and is upstream's `/fork needs a
+    /// saved session` ([`ForkPoints::Unsaved`]).
     ///
     /// Read from the conversation's own state, which is its log as published:
     /// every commit publishes ([`crate::session::SessionRecorder::commit`]).
@@ -2699,12 +2720,10 @@ impl Runtime {
             return ForkPoints::Unsaved;
         }
         let turns = &conversation.recorder.state().turns;
-        let ended = |index: usize| turns.get(index).is_some_and(|turn| turn.outcome.is_some());
         ForkPoints::Points(
             turns
                 .iter()
                 .enumerate()
-                .filter(|(index, _)| ended(*index) && (*index == 0 || ended(index - 1)))
                 .map(|(index, turn)| ForkPoint {
                     turn: index + 1,
                     prompt: turn.user.clone(),
@@ -2715,9 +2734,9 @@ impl Runtime {
 
     /// `/fork`'s Enter (`forkBeforeSelectedPrompt`,
     /// `vercel-labs/fx@481104fd src/core/app/app_session_runtime.zig:2098-2127`):
-    /// a fork of the conversation before its turn `before_turn`, made the
-    /// conversation, and what it replays as -- with the id of the session it
-    /// was forked from.
+    /// a fork of the conversation that ends at `at`, made the conversation,
+    /// and what it replays as -- with the id of the session it was forked
+    /// from.
     ///
     /// **In this order, and only in this order:**
     ///
@@ -2746,14 +2765,14 @@ impl Runtime {
     /// back after the cut is not the fork's ([`bind_conversation`] seeds the
     /// conversation's ledger from the fork's state alone, and a turn records
     /// only what that ledger holds); the saved-session rules are the fork's
-    /// own file, which the store wrote with each deny the source remembered
-    /// and no allow, and which every decision of the fork reads
+    /// own file, which the store wrote with every rule the source holds, and
+    /// which every decision of the fork reads
     /// ([`bind_conversation`] points the authority at it). No child process is the conversation's
     /// to move: the MCP servers are this runtime's and the shell tool's
     /// commands end with their calls.
     fn fork(
         &mut self,
-        before_turn: usize,
+        at: ForkAt,
         mirror: &CancelToken,
     ) -> Option<(super::hydration::Hydration, SessionId)> {
         let conversation = self.conversation.as_ref()?;
@@ -2767,7 +2786,7 @@ impl Runtime {
         let scope = conversation_scope(&self.config).ok()?;
         let fork = self
             .store
-            .fork(&source, before_turn, &self.config.workspace_root)
+            .fork(&source, at, &self.config.workspace_root)
             .ok()?;
         let replay = self.switch_to(
             Resumption {
@@ -2778,6 +2797,41 @@ impl Runtime {
             mirror,
         );
         Some((replay, source))
+    }
+
+    /// `f` in the picker, on a session another xfx has open
+    /// (`forkSelectedSession`, `app_session_runtime.zig` v0.0.21): a fork of it
+    /// made the conversation, and what it replays as, with the id it is of --
+    /// or the session the picker is to answer about, and why.
+    ///
+    /// The other xfx keeps the session, its lock and the turn it may be
+    /// running, which is not in the fork. The fork works where the session
+    /// does and is opened as any session is ([`Self::resume_by_id`]), so one
+    /// of another folder is asked about, by its own id. It is saved by then,
+    /// and stays in the list whatever the answer.
+    fn fork_saved(
+        &mut self,
+        id: &str,
+        mirror: &CancelToken,
+    ) -> Result<
+        (super::hydration::Hydration, SessionId),
+        (String, super::session_picker::ResumeFailure),
+    > {
+        use super::session_picker::ResumeFailure;
+        let unavailable = || (id.to_string(), ResumeFailure::Unavailable);
+        // Settled before anything is made, as [`Self::fork`] settles it.
+        conversation_scope(&self.config).map_err(|_| unavailable())?;
+        let source = SessionId::parse(id).map_err(|_| unavailable())?;
+        let fork = self
+            .store
+            .folder(&source)
+            .and_then(|folder| self.store.fork(&source, ForkAt::Settled, &folder))
+            .map(|fork| fork.id().to_string())
+            .map_err(|_| unavailable())?;
+        match self.resume_by_id(&fork, Elsewhere::Refuse, mirror) {
+            Ok(replay) => Ok((replay, source)),
+            Err(failure) => Err((fork, failure)),
+        }
     }
 
     /// Makes `resumption` the conversation, and answers what it replays as:
@@ -3293,9 +3347,9 @@ impl Runtime {
     }
 
     /// Saves the speed switches with what upstream writes beside them, for
-    /// the provider and the model in force -- under an `XFX_MODEL`, that model
-    /// -- and says what upstream's report keeps ([`super::speed_save::save`]).
-    /// `topic` is upstream's label for the write.
+    /// the provider and the model in force, and says what upstream's report
+    /// keeps ([`super::speed_save::save`]). `topic` is upstream's label for the
+    /// write.
     fn save_speed(&self, topic: &'static str) -> Option<super::notice::Notice> {
         let path = self.config.user_settings_path.as_ref()?;
         super::speed_save::save(
@@ -3323,7 +3377,7 @@ impl Runtime {
     /// is the profile's alone ([`crate::config::EFFORT_KEY`]).
     ///
     /// `None` -- nothing to say -- is the ordinary case, as upstream's benign
-    /// `saved to user settings` line is dropped when the caller has announced
+    /// `saved to global settings` line is dropped when the caller has announced
     /// the change (`reportUserSettingsCommit`, `session_commands.zig:27-85`).
     /// Said, under upstream's label for how the change was made (`model
     /// picker` or `model`, `:914`, `:1187`): that a layer above the profile
@@ -3373,7 +3427,7 @@ impl Runtime {
             }
             Err(err) => Some(super::notice::Notice::error(
                 topic,
-                format!("active for this process but not saved to user settings ({err})"),
+                format!("active for this process but not saved to global settings ({err})"),
             )),
         }
     }
@@ -3656,9 +3710,18 @@ async fn turn_loop(
                 continue;
             }
             Taken::Nothing => continue,
-            Taken::Catalog => continue,
+            Taken::Catalog => {
+                // A llmux model's title is asked for at the lowest effort its
+                // row lists.
+                state.titles.publish_asker(state.title_asker());
+                continue;
+            }
             Taken::CatalogAsked(ask) => {
                 ask_catalog(&mut state, events, ask).await;
+                continue;
+            }
+            Taken::Title(titled) if titled.about == super::titles::About::RecentMessages => {
+                name_again(&mut state, &titled, events, &cancel).await;
                 continue;
             }
             Taken::Title(titled) => {
@@ -3814,13 +3877,24 @@ async fn turn_loop(
                 bridge::send_terminal(events, UiEvent::ForkPoints(points)).await;
                 Ended::Turn
             }
-            TurnWork::Fork { before_turn } => {
-                let answer = match state.fork(before_turn, &cancel.mirror()) {
+            TurnWork::Fork(at) => {
+                let answer = match state.fork(at, &cancel.mirror()) {
                     Some((replay, source)) => UiEvent::Forked {
                         replay,
                         source: source.to_string(),
                     },
                     None => UiEvent::ForkFailed,
+                };
+                bridge::send_terminal(events, answer).await;
+                Ended::Turn
+            }
+            TurnWork::ForkSaved(id) => {
+                let answer = match state.fork_saved(&id, &cancel.mirror()) {
+                    Ok((replay, source)) => UiEvent::Forked {
+                        replay,
+                        source: source.to_string(),
+                    },
+                    Err((id, failure)) => UiEvent::ResumeFailed { id, failure },
                 };
                 bridge::send_terminal(events, answer).await;
                 Ended::Turn
@@ -5306,6 +5380,10 @@ impl crate::agent::StepCompactor for TurnCompactor {
         self.spent.take()
     }
 
+    fn calls(&mut self) -> Vec<crate::session::ModelCall> {
+        self.spent.calls()
+    }
+
     fn stopped(&self) -> Option<String> {
         (self.ended.get() == Some(Feedback::Cancelled))
             .then(|| Feedback::Cancelled.label().to_string())
@@ -5449,7 +5527,7 @@ async fn run_setup(
 /// exactly resolves to itself.
 ///
 /// Then the selection, the effort chosen with it, and **the profile write,
-/// here on the runtime thread** ([`Runtime::save_change`]): `/setup`'s file
+/// here on the runtime thread** ([`Runtime::save_change`]): `/provider`'s file
 /// discipline, off the thread that holds the terminal. The answer goes through
 /// [`bridge::send_terminal`] rather than `send_ui`, for the reason a provider
 /// switch's does: by the time it is sent the change has been made and written
@@ -5507,7 +5585,7 @@ async fn change_model(
                     events,
                     UiEvent::Notice(super::notice::Notice::error(
                         super::settings::EFFORT_TOPIC,
-                        format!("active for this process but not saved to user settings ({err})"),
+                        format!("active for this process but not saved to global settings ({err})"),
                     )),
                 )
                 .await;
@@ -5749,6 +5827,12 @@ impl TurnJournal for StoppedAtApproval<'_> {
         self.inner.presented(call_id, tool, text);
     }
 
+    fn called(&mut self, call: &crate::session::ModelCall) {
+        if !self.left {
+            self.inner.called(call);
+        }
+    }
+
     fn attach_images(&mut self, images: &[crate::image::Image]) -> Option<std::path::PathBuf> {
         self.inner.attach_images(images)
     }
@@ -5886,8 +5970,12 @@ async fn change_speed(state: &mut Runtime, change: SpeedChange, events: &Sender<
     state.record_settings();
     state.publish();
     let corrective = state.applying_held && state.overwrote.speed;
-    // No profile, nothing written: `save_speed` says nothing either way.
-    if state.config.user_settings_path.is_none() {
+    // No profile, nothing written. Nor under the model `XFX_MODEL` names: it is
+    // this run's choice, and so is its speed (`savesModeChange`,
+    // `session_commands.zig:1674-1682@v0.0.21`).
+    if state.config.user_settings_path.is_none()
+        || state.config.process_model() == Some(state.model())
+    {
         return;
     }
     let report = state.save_speed(change.topic);
@@ -5983,6 +6071,24 @@ async fn write_rename(
     }
 }
 
+/// The answer to a `/rename` with no title, between turns (`applyTitleRename`,
+/// `app_session_runtime.zig` v0.0.21): the person's own title from here on,
+/// written as one they type is.
+async fn name_again(
+    state: &mut Runtime,
+    titled: &super::titles::Titled,
+    events: &Sender<UiEvent>,
+    cancel: &Cancellation,
+) {
+    if !state.titles.settle(titled) {
+        return;
+    }
+    bridge::send_terminal(events, UiEvent::NamedAgain(titled.named())).await;
+    if let Some(title) = titled.title() {
+        write_rename(state, title, true, events, cancel).await;
+    }
+}
+
 /// The session is ending under a reset a shutdown outranked
 /// ([`raced_against_control`]): a title typed after that reset still names
 /// the session it would have started, and the shell has already said so.
@@ -6055,6 +6161,15 @@ async fn titled_while<F: Future>(
             biased;
             titled = answers.next() => {
                 if !desk.settle(&titled) {
+                    continue;
+                }
+                // Written when the turn lets go of the log, in its place among
+                // the renames typed meanwhile.
+                if titled.about == super::titles::About::RecentMessages {
+                    if let Some(title) = titled.title() {
+                        control.defer_rename(title.to_string(), false, true);
+                    }
+                    bridge::send_terminal(events, UiEvent::NamedAgain(titled.named())).await;
                     continue;
                 }
                 // A `/rename` typed during the turn is put aside until it
@@ -6738,25 +6853,18 @@ async fn one_turn(
     // way: the view is best effort and the record is not.
     let mut teed = super::full_transcript::Teed::new(
         &mut conversation.recorder,
+        provider_id.label(),
         events.clone(),
         turn.token.clone(),
     );
     // And a refusal the stop answered is recorded as the stop
     // ([`StoppedAtApproval`]).
     let mut journal = StoppedAtApproval::new(&mut teed, control);
-    // And each request the turn settles, as the full transcript's `» network:`
-    // record (`super::full_transcript::Networked`).
-    let provider = super::full_transcript::Networked::new(
-        provider,
-        provider_id.label(),
-        events.clone(),
-        turn.token.clone(),
-    );
     // And each request's images read again from the session's copies, so a
     // changed one fails it before the network hears of it, after the turn's
     // prompt is recorded ([`crate::session::store::CopiesChecked`]).
     let provider = crate::session::store::CopiesChecked {
-        inner: &provider,
+        inner: provider,
         copies: replay_copies,
         failed: Default::default(),
     };
@@ -7071,7 +7179,7 @@ mod tests {
     };
     use crate::provider::effort::TurnSettings;
     use crate::provider::Wire;
-    use crate::session::TurnConclusion;
+    use crate::session::{CallEnd, ModelCall, Resent, TurnConclusion};
     use crate::tools::undo::Mark;
 
     /// A configuration from a home and a workspace that exist and hold no
@@ -8195,7 +8303,7 @@ mod tests {
             said,
             super::super::notice::Notice::neutral(
                 "permission-mode",
-                "saved to user settings (scope=user); fresh sessions here use \
+                "saved to global settings (scope=global); fresh sessions here use \
                  higher-precedence permission_mode=process_override"
             )
         );
@@ -8353,7 +8461,7 @@ mod tests {
         assert_eq!(said.topic, "permission-mode");
         assert!(
             said.body
-                .starts_with("active for this process but not saved to user settings ("),
+                .starts_with("active for this process but not saved to global settings ("),
             "{said:?}"
         );
         assert_eq!(state.config.permission_mode, PermissionMode::Ask);
@@ -9310,6 +9418,28 @@ mod tests {
             SessionEvent::UserMessage {
                 text: format!("prompt {HOSTILE}"),
             },
+            SessionEvent::UsageRecorded {
+                input_tokens: None,
+                output_tokens: None,
+                turn_output_tokens: None,
+                counted: None,
+                call: Some(Box::new(ModelCall {
+                    at_ms: 1,
+                    model: format!("m {HOSTILE}"),
+                    served_by: Some(format!("s {HOSTILE}")),
+                    generation_id: Some(format!("g {HOSTILE}")),
+                    end: CallEnd::Failed {
+                        failure: format!("f {HOSTILE}"),
+                        detail: Some(format!("TOKEN=FICTIONAL {HOSTILE}")),
+                        retry_after_s: None,
+                        resent: Some(Resent {
+                            on_try: 2,
+                            cause: format!("c {HOSTILE}"),
+                        }),
+                    },
+                    ..ModelCall::default()
+                })),
+            },
             SessionEvent::AssistantMessage {
                 text: format!("looking {HOSTILE}"),
                 tool_calls: vec![crate::session::RecordedToolCall {
@@ -9396,13 +9526,38 @@ mod tests {
                         all.push_str(shown.target.as_deref().unwrap_or(""));
                     }
                     HydratedStep::ToolResult { id, .. } => all.push_str(id),
-                    HydratedStep::Answered(answers) => {
+                    HydratedStep::Answered { id, answers } => {
+                        all.push_str(id);
                         for saved in answers {
                             all.push_str(&saved.question);
                             all.push_str(&saved.answer);
                         }
                     }
-                    HydratedStep::Asked => {}
+                    HydratedStep::Asked { id } => all.push_str(id),
+                    // Each of its words as it is: a debug form would spell
+                    // the bytes this looks for.
+                    HydratedStep::Called(call) => {
+                        let CallEnd::Failed {
+                            failure,
+                            detail,
+                            resent,
+                            ..
+                        } = &call.end
+                        else {
+                            panic!("the session's one call failed: {call:?}");
+                        };
+                        for word in [
+                            Some(&call.provider),
+                            Some(&call.model),
+                            call.served_by.as_ref(),
+                            call.generation_id.as_ref(),
+                            Some(failure),
+                            detail.as_ref(),
+                            resent.as_ref().map(|resent| &resent.cause),
+                        ] {
+                            all.push_str(word.expect("every word of the call"));
+                        }
+                    }
                 }
             }
             for (id, detail) in &turn.details {
@@ -9438,6 +9593,9 @@ mod tests {
         // The answered batch's question and answer, decoded and made inert.
         assert!(text.contains("q x ]0;pwned y [2Jz 31m"), "{text:?}");
         assert!(text.contains("a x ]0;pwned y [2Jz 31m"), "{text:?}");
+        // And a request's words, the provider's masked.
+        assert!(text.contains("m x ]0;pwned y [2Jz 31m"), "{text:?}");
+        assert!(!text.contains("FICTIONAL"), "{text:?}");
         assert_eq!(obeyed(&text), Vec::<char>::new(), "{text:?}");
 
         // The picker's, across the channel as the runtime sends it.
@@ -9710,6 +9868,105 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![before.to_string()]
         );
+    }
+
+    /// Every byte of session `id`'s folder that a writer of it owns.
+    fn on_disk(home: &std::path::Path, id: &str) -> [Vec<u8>; 2] {
+        let dir = home.join(".xfx/sessions").join(id);
+        ["events.jsonl", "session.json"].map(|name| std::fs::read(dir.join(name)).expect(name))
+    }
+
+    #[test]
+    fn a_session_another_window_works_in_is_forked_from_the_picker_and_stays_its_own() {
+        use super::super::session_picker::ResumeFailure;
+        // The other window, in the middle of its second turn.
+        let (home, workspace, mut other) = recording();
+        assert!(matches!(
+            one_turn_of(&mut other, "first question alpha", "A"),
+            Ended::Turn
+        ));
+        let theirs = conversation_id(&other);
+        let recorder = &mut other.conversation.as_mut().expect("open").recorder;
+        recorder.commit(SessionEvent::UserMessage {
+            text: "still running".to_string(),
+        });
+        let before = on_disk(home.path(), theirs.as_str());
+
+        let config = config(home.path(), workspace.path());
+        let store = open_store(&config).expect("a store");
+        let mut state = a_runtime(config, store, a_prompter(), a_questioner());
+        let none = CancelToken::new();
+        assert_eq!(
+            state.resume_by_id(theirs.as_str(), Elsewhere::Refuse, &none),
+            Err(ResumeFailure::OpenElsewhere)
+        );
+        let (replay, source) = state.fork_saved(theirs.as_str(), &none).expect("forked");
+        assert_eq!(source, theirs);
+        assert_eq!(replay.title.as_deref(), Some("first question alpha (fork)"));
+        let sent: Vec<&str> = replay.turns.iter().map(|turn| turn.sent.as_str()).collect();
+        assert_eq!(sent, ["first question alpha"]);
+        let fork = conversation_id(&state);
+        assert_ne!(fork, theirs);
+        // The other window has its session, its lock and its turn.
+        assert_eq!(on_disk(home.path(), theirs.as_str()), before);
+        assert!(held_here(&state, &theirs), "its lock was let go");
+        let recorder = &mut other.conversation.as_mut().expect("open").recorder;
+        recorder.commit(SessionEvent::TurnConcluded {
+            outcome: TurnConclusion::left(),
+        });
+        assert_eq!(recorder.failure(), None);
+        // And the fork goes on by itself.
+        assert!(matches!(one_turn_of(&mut state, "mine", "B"), Ended::Turn));
+        assert_eq!(other.fork_points(), {
+            use super::super::fork_menu::{ForkPoint, ForkPoints};
+            let prompts = ["first question alpha", "still running"];
+            ForkPoints::Points(
+                (1..)
+                    .zip(prompts)
+                    .map(|(turn, prompt)| ForkPoint {
+                        turn,
+                        prompt: prompt.to_string(),
+                    })
+                    .collect(),
+            )
+        });
+        // What is no session makes nothing.
+        let made = sessions_in(home.path()).len();
+        for gone in ["not a session id!", "1793751463125-512691a6e5611d2f"] {
+            let refused = state.fork_saved(gone, &none).err();
+            assert_eq!(
+                refused,
+                Some((gone.to_string(), ResumeFailure::Unavailable))
+            );
+        }
+        assert_eq!(sessions_in(home.path()).len(), made);
+    }
+
+    #[test]
+    fn a_fork_of_another_folders_session_works_in_that_folder_and_is_asked_about() {
+        use super::super::session_picker::ResumeFailure;
+        let (home, theirs, mut other) = recording();
+        assert!(matches!(one_turn_of(&mut other, "alpha", "A"), Ended::Turn));
+        let source = conversation_id(&other);
+        let here = tempfile::tempdir().expect("a workspace");
+        let config = config(home.path(), here.path());
+        let store = open_store(&config).expect("a store");
+        let mut state = a_runtime(config, store, a_prompter(), a_questioner());
+        let none = CancelToken::new();
+        let (fork, failure) = state
+            .fork_saved(source.as_str(), &none)
+            .expect_err("asked about");
+        assert_eq!(failure, ResumeFailure::OtherFolder);
+        assert!(state.conversation.is_none(), "opened without an answer");
+        let named = SessionId::parse(&fork).expect("an id");
+        assert_ne!(named, source);
+        let folder = state.store.folder(&named).expect("it is saved");
+        assert_eq!(folder, theirs.path().canonicalize().expect("a real path"));
+        let replay = state
+            .resume_by_id(&fork, Elsewhere::OpenHere, &none)
+            .expect("opened here, as the person said");
+        assert_eq!(replay.title.as_deref(), Some("alpha (fork)"));
+        assert_eq!(state.store.folder(&source).expect("reads"), folder);
     }
 
     #[test]
@@ -11705,6 +11962,9 @@ mod tests {
             fn presented(&mut self, call_id: &str, _tool: &str, _text: &str) {
                 self.1.push(format!("presented {call_id}"));
             }
+            fn called(&mut self, call: &crate::session::ModelCall) {
+                self.1.push(format!("called {}", call.model));
+            }
             fn attach_images(
                 &mut self,
                 images: &[crate::image::Image],
@@ -11811,6 +12071,9 @@ mod tests {
             }
             fn change_made(&mut self, _: &str, _: &crate::permission::ApprovalDiff) {}
             fn presented(&mut self, _: &str, _: &str, _: &str) {}
+            fn called(&mut self, _: &crate::session::ModelCall) {
+                self.0.push("called");
+            }
             fn attach_images(&mut self, _: &[crate::image::Image]) -> Option<std::path::PathBuf> {
                 None
             }
@@ -13559,7 +13822,7 @@ mod tests {
         );
         let failure = UiEvent::Notice(super::super::notice::Notice::error(
             super::super::settings::EFFORT_TOPIC,
-            "active for this process but not saved to user settings \
+            "active for this process but not saved to global settings \
              (injected failure before the rename)",
         ));
         assert_eq!(
@@ -13630,7 +13893,7 @@ mod tests {
             failures,
             [&UiEvent::Notice(super::super::notice::Notice::error(
                 super::super::settings::EFFORT_TOPIC,
-                "active for this process but not saved to user settings \
+                "active for this process but not saved to global settings \
                  (injected failure before the rename)",
             ))],
             "{said:?}"
@@ -13680,7 +13943,7 @@ mod tests {
             said.iter().filter(|event| error(event)).collect::<Vec<_>>(),
             [&UiEvent::Notice(super::super::notice::Notice::error(
                 super::super::settings::EFFORT_TOPIC,
-                "active for this process but not saved to user settings \
+                "active for this process but not saved to global settings \
                  (injected failure before the rename)",
             ))],
             "{said:?}"
@@ -13713,7 +13976,7 @@ mod tests {
             said.iter().filter(|event| error(event)).collect::<Vec<_>>(),
             [&UiEvent::Notice(super::super::notice::Notice::error(
                 "ultrafast",
-                "active for this process but not saved to user settings \
+                "active for this process but not saved to global settings \
                  (injected failure before the rename)",
             ))],
             "{said:?}"
@@ -13802,7 +14065,7 @@ mod tests {
             failures,
             [&UiEvent::Notice(super::super::notice::Notice::error(
                 "ultrafast",
-                "active for this process but not saved to user settings \
+                "active for this process but not saved to global settings \
                  (injected failure before the rename)",
             ))],
             "{said:?}"
@@ -13841,7 +14104,7 @@ mod tests {
         assert_eq!(settings(home.path())["fast_mode"], serde_json::json!(false));
         let failure = UiEvent::Notice(super::super::notice::Notice::error(
             "fast",
-            "active for this process but not saved to user settings \
+            "active for this process but not saved to global settings \
              (injected failure before the rename)",
         ));
         assert_eq!(said.last(), Some(&failure), "{said:?}");
@@ -15025,12 +15288,11 @@ mod tests {
     }
 
     #[test]
-    fn a_speed_change_saves_what_upstream_saves_beside_it_under_a_model_override() {
+    fn a_speed_change_is_saved_with_its_model_unless_that_is_the_one_the_environment_chose() {
         // `applyFastMode` (`session_commands.zig:781-790`): the provider, the
-        // model in force -- here the one `XFX_MODEL` pinned, as upstream writes
-        // `provider_runtime.model(app)` -- and the switches with the binding;
-        // and the commit report keeps the shadowing suffix
-        // (`appendShadowedUserSource`, `:225-240`).
+        // model in force and the switches with the binding -- and nothing
+        // under `XFX_MODEL`'s model, which is this run's
+        // (`savesModeChange`, `:1674-1682@v0.0.21`).
         let home = tempfile::tempdir().expect("a home");
         let workspace = tempfile::tempdir().expect("a workspace");
         let env = Environment::new(
@@ -15040,30 +15302,24 @@ mod tests {
         let config = RuntimeConfig::load_with(&env, workspace.path()).expect("load");
         let store = open_store(&config).expect("a store");
         let mut state = Runtime::with_environment(config, env, store, a_prompter(), a_questioner());
-        let _ = ran_speed(
-            &mut state,
-            SpeedChange {
-                fast: true,
-                ultrafast: false,
-                topic: "fast",
-                provider: ProviderId::Gateway,
-            },
-        );
+        let fast = SpeedChange {
+            fast: true,
+            ultrafast: false,
+            topic: "fast",
+            provider: ProviderId::Gateway,
+        };
+        let _ = ran_speed(&mut state, fast.clone());
+        assert!(state.settings.fast, "it is in force for this run");
+        let profile = home.path().join(".xfx").join("settings.json");
+        assert!(!profile.exists(), "the run's own model was saved");
+        // Another model is the person's choice, and its speed is saved with it.
+        let _ = state.use_exact_model("fake/model-a");
+        let _ = ran_speed(&mut state, fast);
         assert_eq!(
             settings(home.path()),
-            serde_json::json!({"models": {"gateway": "pinned/model"}, "provider": "gateway",
+            serde_json::json!({"models": {"gateway": "fake/model-a"}, "provider": "gateway",
                                "fast_mode": true, "ultrafast_mode": false,
                                "fast_mode_model_bound": true})
-        );
-        // What the band's write of the same change says, above its `» fast:
-        // on` (`super::speed_save`).
-        assert_eq!(
-            state.save_speed("fast"),
-            Some(super::super::notice::Notice::neutral(
-                "fast",
-                "saved to user settings (scope=user); fresh sessions here use \
-                 higher-precedence model=process_override"
-            ))
         );
     }
 
@@ -15087,7 +15343,7 @@ mod tests {
         let config = RuntimeConfig::load_with(&env, workspace.path()).expect("load");
         let store = open_store(&config).expect("a store");
         let mut state = Runtime::with_environment(config, env, store, a_prompter(), a_questioner());
-        let shadow = "saved to user settings (scope=user); fresh sessions here use \
+        let shadow = "saved to global settings (scope=global); fresh sessions here use \
                       higher-precedence ";
 
         assert_eq!(
@@ -15138,7 +15394,7 @@ mod tests {
             said[1],
             UiEvent::Notice(super::super::notice::Notice::neutral(
                 "model",
-                "saved to user settings (scope=user); fresh sessions here use \
+                "saved to global settings (scope=global); fresh sessions here use \
                  higher-precedence model=process_override"
             ))
         );
@@ -15158,7 +15414,7 @@ mod tests {
         assert!(
             notice
                 .body
-                .starts_with("active for this process but not saved to user settings ("),
+                .starts_with("active for this process but not saved to global settings ("),
             "{notice:?}"
         );
         assert_eq!(
@@ -16134,6 +16390,7 @@ mod tests {
             wire: Wire::VercelGateway,
             billing: None,
             service_tier: None,
+            served: None,
         }
     }
 
@@ -16149,6 +16406,7 @@ mod tests {
             wire: Wire::VercelGateway,
             billing: None,
             service_tier: None,
+            served: None,
         }
     }
 
@@ -17156,18 +17414,119 @@ mod tests {
     }
 
     #[test]
-    fn the_desk_asks_only_on_the_gateway_with_a_key() {
-        // `sessionTitleModel` (`src/main.zig:471-475`): the Gateway names a
-        // title model; a configured provider -- llmux's place -- names none.
+    fn the_desk_asks_the_provider_in_force_of_a_model_it_takes() {
+        use super::super::titles::{TitleModel, MODEL};
         let (_home, _workspace, mut state) = titled_runtime(|_| generated("Asked"));
-        assert!(state.title_asker().is_some());
-        state.config.provider = ProviderId::Llmux;
-        state.publish();
-        assert!(!state.titles.ask("fix the renderer"), "llmux was asked");
-        state.config.provider = ProviderId::Gateway;
-        state.config.credential = None;
+        let gateway = state.title_asker().expect("the Gateway");
+        assert!(matches!(gateway, TitleModel::Gateway(..)));
+        assert_eq!(gateway.name(), MODEL);
+        let credential = state.config.credential.take();
         state.publish();
         assert!(!state.titles.ask("fix the renderer"), "asked with no key");
+
+        // llmux takes no key, and is asked of the session's own model.
+        state.config.provider = ProviderId::Llmux;
+        assert!(state.title_asker().is_none(), "asked of no address");
+        state.config.llmux_url = Some("http://127.0.0.1:9".to_string());
+        let model = state.model().to_string();
+        let asked = |state: &Runtime| match state.title_asker() {
+            Some(TitleModel::Llmux { model, effort, .. }) => (model, effort),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(asked(&state), (model.clone(), None), "no catalog yet");
+        let catalog = CatalogState::Loaded(vec![leveled(&model, &["low", "high"])]);
+        state.selector.set_catalog_for_test(catalog);
+        assert_eq!(asked(&state), (model, Some("low".to_string())));
+        state.publish();
+        assert!(state.titles.ask("fix the renderer"), "llmux was not asked");
+        assert!(credential.is_some());
+    }
+
+    #[test]
+    fn a_rename_with_no_title_gives_the_person_a_title_of_their_own_or_says_why_not() {
+        use super::super::titles::{Outcome, Start, Unavailable};
+        // `applyTitleRename`, `app_session_runtime.zig` v0.0.21.
+        let failing = Arc::new(AtomicBool::new(true));
+        let fails = Arc::clone(&failing);
+        let (_home, _workspace, mut state) = titled_runtime(move |excerpt| {
+            assert_eq!(excerpt, "User: fix the renderer");
+            if fails.load(Ordering::SeqCst) {
+                Outcome::Unavailable(Unavailable::Provider(500))
+            } else {
+                generated("Renderer loop")
+            }
+        });
+        let cancel = Cancellation::new(CancelToken::new());
+        let (events, mut seen) = mpsc::channel::<UiEvent>(bridge::UI_EVENTS);
+        state.ready(&CancelToken::new()).expect("a conversation");
+        state.publish_replies();
+        assert_eq!(state.titles.ask_again(), Start::NothingToName);
+        concluded(&mut state, "fix the renderer");
+        state.publish_replies();
+        let mut named = |state: &mut Runtime| {
+            assert_eq!(state.titles.ask_again(), Start::Started);
+            let titled = next_title_within(state, TEST_DRAIN).expect("an answer");
+            on_a_runtime(name_again(state, &titled, &events, &cancel));
+            let said: Vec<UiEvent> = std::iter::from_fn(|| seen.try_recv().ok()).collect();
+            said
+        };
+        let why = "the title model refused the request (server_error)".to_string();
+        assert_eq!(named(&mut state), [UiEvent::NamedAgain(Err(why))]);
+        assert!(rename_frames(&state).is_empty(), "a failure was written");
+        failing.store(false, Ordering::SeqCst);
+        let title = "Renderer loop".to_string();
+        assert_eq!(named(&mut state), [UiEvent::NamedAgain(Ok(title))]);
+        assert_eq!(
+            rename_frames(&state),
+            [r#""event":{"kind":"session_renamed","title":"Renderer loop"}}"#]
+        );
+    }
+
+    #[test]
+    fn a_rename_with_no_title_answered_in_a_turn_takes_its_place_among_those_typed() {
+        // The log is the turn's to write until it ends: the title waits with
+        // the renames typed meanwhile, so the last one is the session's.
+        let (_control_tx, control_rx) = mpsc::unbounded_channel::<TurnControl>();
+        let control = ControlChannel::new(control_rx);
+        let (events, mut seen) = mpsc::channel::<UiEvent>(bridge::UI_EVENTS);
+        let (_home, _workspace, state) = titled_runtime(|_| generated("From the model"));
+        let (desk, mut answers) =
+            super::super::titles::TitleDesk::answering(true, |_| generated("From the model"));
+        desk.publish_asker(state.title_asker());
+        desk.publish_recent(Some((desk.lineage(), "User: a".to_string())));
+        assert_eq!(desk.ask_again(), super::super::titles::Start::Started);
+        control.defer_rename("Typed before".to_string(), false, true);
+        let probe = desk.clone();
+        let body = async move {
+            while probe.ask_again() == super::super::titles::Start::Running {
+                tokio::task::yield_now().await;
+            }
+        };
+        let shown = desk.lineage();
+        let ((), kept) = on_a_runtime(titled_while(
+            body,
+            Some(&mut answers),
+            &desk,
+            shown,
+            &control,
+            &events,
+        ));
+        assert!(kept.is_empty(), "written as a title nobody asked for");
+        let title = "From the model".to_string();
+        assert_eq!(seen.try_recv(), Ok(UiEvent::NamedAgain(Ok(title))));
+        let put_aside: Vec<String> = control
+            .take_deferred()
+            .into_iter()
+            .map(|deferred| match deferred {
+                Deferred::Rename {
+                    title,
+                    after_reset: false,
+                    announced: true,
+                } => title,
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(put_aside, ["Typed before", "From the model"]);
     }
 
     #[test]
@@ -17524,7 +17883,8 @@ mod tests {
         let recorded = state.conversation.as_ref().expect("open").recorder.state();
         assert_eq!(recorded.title().as_deref(), Some("Fix the renderer"));
         assert_eq!(recorded.turns.len(), 1);
-        // The turn's own usage frame, and none for the title.
+        // The frame of the turn's one request and the turn's own, and none for
+        // the title.
         let conversation = state.conversation.as_ref().expect("open");
         let log = std::fs::read_to_string(
             state
@@ -17533,7 +17893,7 @@ mod tests {
                 .join(crate::session::EVENTS_FILE),
         )
         .expect("the log");
-        assert_eq!(log.matches("\"kind\":\"usage_recorded\"").count(), 1);
+        assert_eq!(log.matches("\"kind\":\"usage_recorded\"").count(), 2);
         assert!(!state.titles.running());
         assert!(
             state.title_answers.is_some(),
@@ -17714,10 +18074,10 @@ mod tests {
     }
 
     #[test]
-    fn a_fork_is_offered_before_each_prompt_whose_turn_and_the_one_before_it_ended() {
-        // `forkPoints` (`session_adapter.zig:2388-2416@481104fd`): one point
-        // per turn that ended, oldest first, with what was typed. Nothing asked
-        // yet is no point at all -- upstream's `nothing to fork yet`.
+    fn a_fork_is_offered_before_each_prompt_and_of_the_session_as_it_stands() {
+        // `forkPoints` (`session_adapter.zig` v0.0.21): one point per turn,
+        // oldest first, with what was typed. Nothing asked yet is no point at
+        // all -- upstream's `nothing to fork yet`.
         let home = tempfile::tempdir().expect("a home");
         let workspace = tempfile::tempdir().expect("a workspace");
         let config = config(home.path(), workspace.path());
@@ -17743,13 +18103,33 @@ mod tests {
             ]
         );
         // A turn whose conclusion never reached the log -- a crash mid-turn --
-        // is not offered, and neither is the one after it: the store refuses a
-        // fork that would keep it.
+        // is one too, and the session as it stands holds it, over.
         let conversation = state.conversation.as_mut().expect("open");
         conversation.recorder.commit(SessionEvent::UserMessage {
             text: "cut off".to_string(),
         });
-        assert_eq!(points(&state).len(), 2);
+        assert_eq!(points(&state)[2], (3, "cut off".to_string()));
+        let source = conversation_id(&state);
+        let before = log_of(&state, &source);
+        let (replay, _) = state
+            .fork(ForkAt::Now, &CancelToken::new())
+            .expect("forked");
+        let sent = |replay: &super::super::hydration::Hydration| -> Vec<String> {
+            replay.turns.iter().map(|turn| turn.sent.clone()).collect()
+        };
+        assert_eq!(sent(&replay), ["first\nprompt", "second prompt", "cut off"]);
+        assert_eq!(log_of(&state, &source), before, "the source was written");
+        let turns = &state
+            .conversation
+            .as_ref()
+            .expect("open")
+            .recorder
+            .state()
+            .turns;
+        assert_eq!(turns[2].outcome, Some(TurnConclusion::left()));
+        // It goes on from there.
+        assert!(matches!(one_turn_of(&mut state, "go on", "C"), Ended::Turn));
+        assert_eq!(points(&state).len(), 4);
     }
 
     #[test]
@@ -17864,7 +18244,7 @@ mod tests {
         let before = (log_of(&state, &source), folders(home.path()));
 
         assert!(
-            state.fork(2, &CancelToken::new()).is_none(),
+            state.fork(ForkAt::Before(2), &CancelToken::new()).is_none(),
             "a fork was made from a log that stopped"
         );
         assert_eq!(conversation_id(&state), source);
@@ -17907,7 +18287,7 @@ mod tests {
         std::fs::remove_dir_all(workspace.path()).expect("the workspace goes");
         assert!(conversation_scope(&state.config).is_err());
 
-        assert!(state.fork(2, &CancelToken::new()).is_none());
+        assert!(state.fork(ForkAt::Before(2), &CancelToken::new()).is_none());
         std::fs::create_dir(workspace.path()).expect("the workspace is back");
         assert_eq!(conversation_id(&state), source);
         let after = (
@@ -17942,7 +18322,9 @@ mod tests {
         let source = conversation_id(&state);
         let before = log_of(&state, &source);
 
-        let (replay, forked_from) = state.fork(2, &CancelToken::new()).expect("forked");
+        let (replay, forked_from) = state
+            .fork(ForkAt::Before(2), &CancelToken::new())
+            .expect("forked");
         assert_eq!(forked_from, source);
         let fork = conversation_id(&state);
         assert_ne!(fork, source);
@@ -18016,14 +18398,16 @@ mod tests {
         let source = conversation_id(&state);
         let before = log_of(&state, &source);
         for before_turn in [0, 3] {
-            assert!(state.fork(before_turn, &CancelToken::new()).is_none());
+            assert!(state
+                .fork(ForkAt::Before(before_turn), &CancelToken::new())
+                .is_none());
             assert_eq!(conversation_id(&state), source);
             assert_eq!(log_of(&state, &source), before);
             assert_eq!(sessions_in(home.path()), vec![source.to_string()]);
         }
         // And no conversation is no fork.
         state.conversation = None;
-        assert!(state.fork(1, &CancelToken::new()).is_none());
+        assert!(state.fork(ForkAt::Before(1), &CancelToken::new()).is_none());
     }
 
     #[test]
@@ -18084,7 +18468,7 @@ mod tests {
         state.config.permission_mode = PermissionMode::Auto;
 
         state
-            .fork(3, &CancelToken::new())
+            .fork(ForkAt::Before(3), &CancelToken::new())
             .expect("forked before the third");
         let held = |state: &Runtime| {
             let conversation = state.conversation.as_ref().expect("open");
@@ -18134,7 +18518,7 @@ mod tests {
         ));
         let source = conversation_id(&state);
         state
-            .fork(1, &CancelToken::new())
+            .fork(ForkAt::Before(1), &CancelToken::new())
             .expect("forked before the first");
         let fork = conversation_id(&state);
         assert!(state
@@ -21782,7 +22166,7 @@ mod tests {
         let answered: Vec<_> = steps
             .iter()
             .filter_map(|step| match step {
-                HydratedStep::Answered(answers) => Some(answers.clone()),
+                HydratedStep::Answered { answers, .. } => Some(answers.clone()),
                 _ => None,
             })
             .collect();
@@ -21795,7 +22179,9 @@ mod tests {
             "{steps:?}"
         );
         assert!(
-            !steps.iter().any(|step| matches!(step, HydratedStep::Asked)),
+            !steps
+                .iter()
+                .any(|step| matches!(step, HydratedStep::Asked { .. })),
             "{steps:?}"
         );
 

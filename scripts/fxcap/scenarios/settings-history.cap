@@ -2,6 +2,8 @@
 # off (a prompt kept nowhere), on again (a prompt kept), then a fresh launch
 # on the same HOME and what Up recalls there. Each step's file by `home`.
 # fx's harness launches it with FX_SOUND=0; xfx is given the same start.
+# fx has a row more under it, `Rex session names`, that xfx leaves out
+# (.prd/09-v1-scope.md), so fx takes one Up more to `Prompt history`.
 xfx: env XFX_SOUND=off
 gateway settings-history-turns.json
 wait 2
@@ -13,6 +15,7 @@ type /settings
 key Enter
 wait 1
 key Up
+fx: key Up
 wait 0.3
 snap marked
 key Right
@@ -34,6 +37,7 @@ type /settings
 key Enter
 wait 1
 key Up
+fx: key Up
 wait 0.3
 key Right
 wait 0.8

@@ -49,7 +49,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use crate::markdown::code_highlight::{self, Variant};
-use crate::markdown::{code_highlight_languages, theme as syntax};
+use crate::markdown::code_highlight_languages;
 use crate::mcp::words::{self, Stand};
 use crate::tools::row::About;
 use crate::tools::short_command::{self, Named, Steps};
@@ -58,7 +58,7 @@ use crate::tools::{
 };
 
 use super::hyperlink;
-use super::theme::{DocumentRow, Mode, Palette, Redraw, CANCELLED_MARK};
+use super::theme::{DocumentRow, Palette, Redraw, Slot, CANCELLED_MARK};
 use super::wrap;
 
 /// What a stopped group's own line asks, after what was stopped
@@ -87,13 +87,6 @@ const COMMAND_SOURCE_BYTES: usize = 120 * 120;
 /// bound keeps a four-megabyte command from being copied into every rebuild of
 /// the block.
 const COMMAND_TARGET_BYTES: usize = COMMAND_SOURCE_BYTES - 1;
-
-/// How many bytes of a command fx's status phrase keeps, spelled: the phrase
-/// the call's row is made from before the transcript puts the stored command
-/// in its place (`max_run_command_activity_bytes`, `tool_presentation.zig:21`;
-/// `formatRunCommandActivity`, `:393-416`), and the one Ctrl-O looks in for an
-/// argument the heading already shows ([`status`]).
-const COMMAND_STATUS_BYTES: usize = 120;
 
 /// How many bytes of a file change's path a row keeps, spelled: fx's bound
 /// for it (`diff.max_encoded_label_bytes`, `src/core/output/diff.zig:10@481104fd`,
@@ -296,10 +289,10 @@ impl Kind {
 }
 
 /// Commands coloured once, by their text and whether the screen is dark.
-type Colours = RefCell<HashMap<(String, bool), String>>;
+type Colours = RefCell<HashMap<String, String>>;
 
 /// The calls of one group, in the order they started.
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub(crate) struct ToolGroup {
     calls: Vec<Call>,
     /// The rows last handed to the transcript, or empty while the group has no
@@ -336,7 +329,7 @@ enum Stage {
     TurnOver,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct Call {
     id: String,
     shown: Shown,
@@ -714,6 +707,8 @@ impl<'a> Same<'a> {
     }
 
     fn joins(&self, row: &Row<'a>) -> bool {
+        #[cfg(test)]
+        ROWS_ASKED.with(|asked| asked.set(asked.get() + 1));
         match (self, &row.same) {
             (Self::Alone | Self::Commands, _) => false,
             (Self::Change { file, named }, Self::Change { file: other, .. }) => {
@@ -723,6 +718,43 @@ impl<'a> Same<'a> {
             (Self::Session(key), same) => *same == Self::Session(*key) || row.session == Some(*key),
             (one, other) => one == other,
         }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many times a row was asked whether a call is one of its own.
+    static ROWS_ASKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The rows of changed files, by the file and by each path a change named it
+/// by, so that a call finds the row [`Same::joins`] would without asking every
+/// one: a turn can change hundreds of files, and each of its events lays the
+/// group out again.
+#[derive(Default)]
+struct Changed<'a> {
+    files: HashMap<Cow<'a, str>, usize>,
+    named: HashMap<Cow<'a, str>, usize>,
+}
+
+impl<'a> Changed<'a> {
+    fn row(&self, file: &str, named: &str) -> Option<usize> {
+        let (file, named) = (self.files.get(file), self.named.get(named));
+        file.into_iter().chain(named).min().copied()
+    }
+
+    /// The row a change of `file` that names it `named` is put on, if there is
+    /// one: `next` is the one it begins otherwise.
+    fn put(&mut self, file: Cow<'a, str>, named: Cow<'a, str>, next: usize) -> Option<usize> {
+        let at = self.row(&file, &named);
+        if at.is_none() {
+            self.files.insert(file, next);
+        }
+        // A path can name two rows' files, and the first of them has it.
+        let on = at.unwrap_or(next);
+        let first = self.named.entry(named).or_insert(on);
+        *first = on.min(*first);
+        at
     }
 }
 
@@ -883,6 +915,7 @@ impl<'a> Row<'a> {
 /// keeps the place of its first call and shows its latest.
 fn rows<'a>(calls: &'a [Call], retries: &Retries, open: bool, reviewing: bool) -> Vec<Row<'a>> {
     let mut rows: Vec<Row<'a>> = Vec::new();
+    let mut changed = Changed::default();
     for (index, call) in calls.iter().enumerate() {
         if retries.gone(index) || hidden(call, reviewing) {
             continue;
@@ -905,11 +938,15 @@ fn rows<'a>(calls: &'a [Call], retries: &Retries, open: bool, reviewing: bool) -
             }
         }
         let tries = retries.tries.get(&index).copied().unwrap_or(0);
-        let near = match same {
-            Same::Command(_) => rows.len().saturating_sub(1),
-            _ => 0,
+        let joined = match &same {
+            Same::Change { file, named } => changed.put(file.clone(), named.clone(), rows.len()),
+            Same::Command(_) => rows
+                .len()
+                .checked_sub(1)
+                .filter(|at| same.joins(&rows[*at])),
+            _ => rows.iter().position(|row| same.joins(row)),
         };
-        if let Some(at) = (near..rows.len()).find(|at| same.joins(&rows[*at])) {
+        if let Some(at) = joined {
             rows[at].add(call, index, tries);
             continue;
         }
@@ -1093,7 +1130,7 @@ struct Paint<'a> {
     base: &'static str,
     failure: &'static str,
     reset: &'static str,
-    commands: Option<(&'a Colours, Palette)>,
+    commands: Option<&'a Colours>,
     /// Whether a file's name links to it.
     links: bool,
 }
@@ -1111,9 +1148,9 @@ impl<'a> Paint<'a> {
     fn block(palette: Palette, colours: &'a Colours) -> Self {
         Self {
             base: palette.statusline(),
-            failure: palette.dim(),
+            failure: palette.failure(),
             reset: palette.reset(),
-            commands: Some((colours, palette)),
+            commands: Some(colours),
             links: true,
         }
     }
@@ -1126,17 +1163,42 @@ impl<'a> Paint<'a> {
         format!("{}{text}{}{}", self.failure, self.reset, self.base)
     }
 
+    /// A change's counts (` +4/-28`), each in its sign's colour where a theme
+    /// gives it one (`accentTrailingDiffStats`,
+    /// `tool_group_projection.zig:1069-1108@v0.0.21`).
+    fn signed(&self, counts: &str) -> String {
+        if self.commands.is_none() {
+            return counts.to_string();
+        }
+        let mut out = String::new();
+        for piece in counts.split_inclusive([' ', '/']) {
+            let count = piece.trim_end_matches([' ', '/']);
+            let slot = match count.chars().next() {
+                Some('+') => Slot::DiffAddedMarker,
+                Some('-') => Slot::DiffRemovedMarker,
+                _ => {
+                    out.push_str(piece);
+                    continue;
+                }
+            };
+            let after = &piece[count.len()..];
+            out.push_str(&[slot.tag(), count, "\u{1b}[39m", self.base, after].concat());
+        }
+        out
+    }
+
     /// A command, or one step of one, with its words coloured.
     fn command(&self, text: &str) -> String {
-        let Some((colours, palette)) = self.commands else {
+        let Some(colours) = self.commands else {
             return text.to_string();
         };
-        let key = (text.to_string(), palette.mode == Mode::Light);
-        if let Some(known) = colours.borrow().get(&key) {
+        if let Some(known) = colours.borrow().get(text) {
             return known.clone();
         }
-        let painted = highlighted(text, self.base, palette);
-        colours.borrow_mut().insert(key, painted.clone());
+        let painted = highlighted(text, self.base);
+        colours
+            .borrow_mut()
+            .insert(text.to_string(), painted.clone());
         painted
     }
 
@@ -1219,17 +1281,15 @@ fn link_to(name: &str, file: &str) -> Option<String> {
 
 /// `command` with its shell words coloured and everything between them in
 /// `base`, or `command` as it is when there is nothing in it to colour.
-fn highlighted(command: &str, base: &str, palette: Palette) -> String {
+fn highlighted(command: &str, base: &str) -> String {
     let Some(profile) = code_highlight_languages::resolve("sh") else {
         return command.to_string();
     };
-    let light = palette.mode == Mode::Light;
-    let variant = if light { Variant::Light } else { Variant::Dark };
-    let theme = syntax::builtin(light);
-    if code_highlight::highlight(command, profile, variant, None, &theme) == command {
+    let theme = super::theme::answer();
+    if code_highlight::highlight(command, profile, Variant::Dark, None, &theme) == command {
         return command.to_string();
     }
-    code_highlight::highlight(command, profile, variant, Some(base), &theme)
+    code_highlight::highlight(command, profile, Variant::Dark, Some(base), &theme)
 }
 
 /// A row's words, in the order they give way when there is too little room.
@@ -1363,7 +1423,7 @@ impl Row<'_> {
                 body: format!(
                     "{verb} {}{}",
                     paint.file(name, self.file),
-                    counts(self.changes)
+                    paint.signed(&counts(self.changes))
                 ),
                 tail: format!(" \u{b7} {one}"),
                 ..Text::default()
@@ -1379,7 +1439,7 @@ impl Row<'_> {
         };
         let tail = match completed {
             0 => String::new(),
-            _ if changes => counts(self.changes),
+            _ if changes => paint.signed(&counts(self.changes)),
             completed => format!(" \u{b7} {completed} completed"),
         };
         Text {
@@ -1512,8 +1572,8 @@ impl Row<'_> {
         let mut tail = String::new();
         if change {
             tail.push_str(&match (&self.same, &call.state) {
-                (Same::Change { .. }, _) => counts(self.changes),
-                (_, State::Done(Some(changes))) => counts(*changes),
+                (Same::Change { .. }, _) => paint.signed(&counts(self.changes)),
+                (_, State::Done(Some(changes))) => paint.signed(&counts(*changes)),
                 _ => String::new(),
             });
         }
@@ -1946,7 +2006,7 @@ impl Tally {
             lead.push_str(&words[..1].to_uppercase());
             lead.push_str(&words[1..]);
             if collapsed && *first == Work::Changes {
-                lead.push_str(&spaced_counts(self.lines));
+                lead.push_str(&paint.signed(&spaced_counts(self.lines)));
             }
             let named = rest.len().min(HEADER_KINDS - 1);
             for (index, work) in rest[..named].iter().enumerate() {
@@ -2307,27 +2367,15 @@ impl ToolGroup {
         Some(block)
     }
 
-    /// The group's own rows, each with how it is drawn in either mode.
-    fn block(&self, palette: Palette) -> Block {
-        let other = self.lines(Palette {
-            mode: match palette.mode {
-                Mode::Dark => Mode::Light,
-                Mode::Light => Mode::Dark,
-            },
-        });
+    /// The group's own rows.
+    pub(crate) fn block(&self, palette: Palette) -> Block {
         let mut block = Block::default();
-        for (line, other) in self.lines(palette).into_iter().zip(other) {
-            // A stopped group's own line is not drawn again but recoloured, as
-            // upstream rewrites that entry's bytes at a switch.
+        for line in self.lines(palette) {
             let drawn = line.kind == DocumentRow::ToolGroup;
-            let both = |mine: String, other: String| match palette.mode {
-                Mode::Dark => Redraw::new(mine, other),
-                Mode::Light => Redraw::new(other, mine),
-            };
             block.redraws.push(drawn.then(|| {
-                let redraw = both(line.text.clone(), other.text);
-                match line.folded.zip(other.folded) {
-                    Some((mine, other)) => redraw.folding_to(both(mine, other)),
+                let redraw = Redraw::new(&line.text);
+                match &line.folded {
+                    Some(folded) => redraw.folding_to(folded),
                     None => redraw,
                 }
             }));
@@ -2414,7 +2462,7 @@ impl ToolGroup {
             match header.strip_prefix('\u{25cf}') {
                 Some(rest) => format!(
                     "{}\u{25cf}{}{}{}{}{}",
-                    palette.hint(),
+                    palette.card(),
                     palette.reset(),
                     // A header cut to two cells has none.
                     if rest.starts_with(' ') { " " } else { "" },
@@ -2564,7 +2612,7 @@ impl ToolGroup {
             base: "",
             failure: "",
             reset: palette.reset(),
-            commands: Some((&self.colours, palette)),
+            commands: Some(&self.colours),
             links: false,
         };
         self.calls
@@ -2583,7 +2631,9 @@ impl Call {
         let presentation = self.shown.presentation;
         let (mark, colour) = match &self.state {
             State::Cancelled => (CANCELLED_MARK, palette.warning()),
-            state if state.failed() || *state == State::Denied => ("\u{25cf}", palette.warning()),
+            State::Denied => ("\u{2298}", palette.danger()),
+            state if state.failed() => ("\u{25cf}", palette.danger()),
+            state if !state.settled() => ("\u{25cf}", ""),
             _ => ("\u{25cf}", palette.succeeded()),
         };
         let whole = match self.target() {
@@ -2609,10 +2659,10 @@ impl Call {
                 .replacen(self.name(), &whole, 1),
         };
         if let State::Done(Some(changes)) = &self.state {
-            said.push_str(&match (changes.added, changes.removed) {
+            said.push_str(&paint.signed(&match (changes.added, changes.removed) {
                 (added, removed) if added > 0 && removed > 0 => format!(" +{added} / -{removed}"),
                 _ => counts(*changes),
-            });
+            }));
         }
         if self.state.failed() && (self.kind != Kind::Command || self.never_ran()) {
             if let Some(reason) = self.why() {
@@ -2709,7 +2759,7 @@ fn counted(calls: &[Call]) -> String {
 /// (`super::bridge`'s `made_inert`) and the row spells it again unchanged.
 pub(crate) fn spelled(target: &str, presentation: Presentation) -> String {
     if presentation.activity == Activity::Command {
-        return command_spelled(target, COMMAND_TARGET_BYTES, true);
+        return command_spelled(target, COMMAND_TARGET_BYTES);
     }
     if !names_a_changed_file(presentation) {
         return spelled_whole(target);
@@ -2749,42 +2799,9 @@ fn names_a_changed_file(presentation: Presentation) -> bool {
         .any(|spec| spec.presentation() == presentation)
 }
 
-/// fx's status phrase for a call with this argument as the model wrote it,
-/// or `None` when its status is the whole argument -- the text Ctrl-O looks in
-/// for an argument the heading already shows (`argumentVisibleInToolHeading`,
-/// `src/ui/full_transcript_screen.zig:6594-6619@481104fd`, reads the status
-/// entry's own bytes, not the command the heading puts in its place).
-///
-/// A command's is its first [`COMMAND_STATUS_BYTES`] spelled -- and, as fx's,
-/// with no `...` for a command read only in part, which the row's own spelling
-/// has (ledger `call-row-source-cut`) -- so a command past them keeps its
-/// argument row even where the heading shows it whole. A
-/// command call with no command has an empty one, which holds nothing. Any
-/// other call's status is its whole argument, which its row shows.
-///
-/// `shown` must be the **raw** call -- the tool's own decode of the model's
-/// arguments, before the channel spells them (`super::bridge`'s
-/// `spelled_shown`): a bound applied to the spelled text could fall inside an
-/// escape's spelling, where fx's, on the raw command, falls before the whole
-/// escape, and a value ending in `\` would be found where fx finds none.
-pub(crate) fn status(shown: &Shown) -> Option<String> {
-    (shown.presentation.activity == Activity::Command).then(|| {
-        shown
-            .target
-            .as_deref()
-            .map(|target| command_spelled(target, COMMAND_STATUS_BYTES, false))
-            .unwrap_or_default()
-    })
-}
-
-/// A command as [`spelled`] spells it, at `max` bytes -- and, with
-/// `mark_unread`, ended `...` where it was read only in part.
-///
-/// The status is fx's phrase (but for the unported `cd . &&` and workspace-root
-/// `.`, `docs/parity.md:238`): it says nothing of a command fx stopped reading
-/// (`tool_presentation.zig:441-445@481104fd` marks only what its encoder cuts),
-/// and a marker there would put in a `.` fx's has not and hide `cwd: .`.
-fn command_spelled(target: &str, max: usize, mark_unread: bool) -> String {
+/// A command as [`spelled`] spells it, at `max` bytes, ended `...` where it
+/// was read only in part.
+fn command_spelled(target: &str, max: usize) -> String {
     let mut spelling = Spelling::new(max);
     let mut line_break = false;
     let mut written = false;
@@ -2799,7 +2816,7 @@ fn command_spelled(target: &str, max: usize, mark_unread: bool) -> String {
                 .chars()
                 .any(|left| !matches!(left, ' ' | '\t' | '\r' | '\n'))
             {
-                spelling.cut |= mark_unread;
+                spelling.cut = true;
             }
             break;
         }
@@ -2821,7 +2838,7 @@ fn command_spelled(target: &str, max: usize, mark_unread: bool) -> String {
             // The rest of it is left unread, so the row is marked cut too.
             let mut bytes = [0u8; 4];
             character.encode_utf8(&mut bytes);
-            spelling.cut |= mark_unread;
+            spelling.cut = true;
             bytes[..COMMAND_SOURCE_BYTES - at]
                 .iter()
                 .all(|byte| spelling.token(&format!("\\x{byte:02x}")))
@@ -2961,6 +2978,7 @@ mod tests {
     use crate::tools::question::ASK_USER_QUESTION;
     use crate::tools::ToolSpec;
     use crate::tools::{read, terminal};
+    use crate::tui::theme::{under, Mode, Slot};
     use serde_json::json;
 
     const DARK: Palette = Palette { mode: Mode::Dark };
@@ -2969,9 +2987,10 @@ mod tests {
     /// Upstream's grayscale greys, written out rather than read off the
     /// palette, so a palette that drifted is caught here rather than agreed
     /// with.
-    const HINT: &str = "\u{1b}[38;5;255m";
-    const TEXT: &str = "\u{1b}[38;5;245m";
-    const WORD: &str = "\u{1b}[38;5;252m";
+    const HINT: &str = Slot::Hint.tag();
+    const CARD: &str = Slot::CardMarker.tag();
+    const TEXT: &str = Slot::Statusline.tag();
+    const WORD: &str = Slot::Function.tag();
     const RESET: &str = "\u{1b}[0m";
     const FG_OFF: &str = "\u{1b}[39m";
 
@@ -3241,7 +3260,7 @@ mod tests {
         let rows = painted(&calls().did(reads("a.txt")).ran("ls").closed().group, DARK);
         assert_eq!(
             rows[0],
-            format!("{HINT}\u{25cf}{RESET} {TEXT}Ran a command, read a file \u{2713}{RESET}")
+            format!("{CARD}\u{25cf}{RESET} {TEXT}Ran a command, read a file \u{2713}{RESET}")
         );
         assert_eq!(rows[1], format!("{TEXT}\u{251c} Read a.txt{RESET}"));
         assert!(
@@ -3258,7 +3277,7 @@ mod tests {
             .closed();
         let row = &painted(&failed.group, LIGHT)[2];
         assert!(
-            row.contains(&format!("{}Couldn't read b.txt", LIGHT.dim())),
+            row.contains(&format!("{}Couldn't read b.txt", LIGHT.failure())),
             "{row:?}"
         );
     }
@@ -4491,7 +4510,8 @@ mod tests {
         let line = &painted(&group, DARK)[2];
         assert!(
             line.starts_with(&format!(
-                "{WORD}\u{25aa}{RESET}{HINT} Cancelled{RESET} \u{b7}"
+                "{}\u{25aa}{RESET}{HINT} Cancelled{RESET} \u{b7}",
+                DARK.warning()
             )),
             "{line:?}"
         );
@@ -4508,7 +4528,7 @@ mod tests {
             .group;
         for palette in [DARK, LIGHT] {
             assert!(
-                painted(&group, palette)[4].contains("\u{1b}[38;5;245md.txt"),
+                painted(&group, palette)[4].contains(&format!("{}d.txt", palette.tool_output())),
                 "{palette:?}"
             );
         }
@@ -4732,7 +4752,7 @@ mod tests {
         let rows = painted(&calls().did(mcp_call("mcp_web_echo")).group, DARK);
         assert_eq!(
             rows[0],
-            format!("{HINT}\u{25cf}{RESET} {TEXT}Used Web to echo{RESET}")
+            format!("{CARD}\u{25cf}{RESET} {TEXT}Used Web to echo{RESET}")
         );
         let group = calls().running(mcp_call("mcp_web_echo"));
         assert!(!group.group.running_command() || group.group.running());
@@ -4762,10 +4782,9 @@ mod tests {
 
     #[test]
     fn a_blocks_kinds_and_drawings_name_each_row_it_has() {
-        // Upstream projects the header and the calls again in the new theme
-        // and draws a stopped group's own line from its bytes, so the header
-        // and each row carry what they are in each mode, and the blank rows
-        // and that line carry nothing. Collapsed, the header alone.
+        // The header and each call's row can be found again by what they are;
+        // the blank rows and a stopped group's own line cannot. Collapsed, the
+        // header alone.
         let group = || {
             calls()
                 .ran("echo \"hi\" 42 # note")
@@ -4774,7 +4793,6 @@ mod tests {
                 .group
         };
         let dark = group().redraw(DARK, &[]).expect("rows");
-        let light = group().redraw(LIGHT, &[]).expect("rows");
         assert_eq!(
             dark.kinds,
             [
@@ -4786,15 +4804,12 @@ mod tests {
                 DocumentRow::Plain,
             ]
         );
-        assert_eq!(dark.kinds, light.kinds);
-        assert_eq!(dark.redraws, light.redraws);
         assert_eq!(dark.redraws.len(), dark.rows.len());
         for (index, (redraw, kind)) in dark.redraws.iter().zip(&dark.kinds).enumerate() {
             match redraw {
                 Some(redraw) => {
                     assert_eq!(*kind, DocumentRow::ToolGroup, "row {index}");
-                    assert_eq!(redraw.drawn(Mode::Dark), dark.rows[index]);
-                    assert_eq!(redraw.drawn(Mode::Light), light.rows[index]);
+                    assert_eq!(redraw.drawn(), dark.rows[index]);
                 }
                 None => assert_ne!(*kind, DocumentRow::ToolGroup, "row {index}"),
             }
@@ -4814,7 +4829,7 @@ mod tests {
     /// `block` placed from row 1 down on a 120-column grid, as the frame
     /// records an append's rows, and a turn's summary (the dim grey, 245 on
     /// dark like the group's own) under them.
-    fn on_a_grid(block: &Block, palette: Palette) -> (super::super::grid::Grid, u16) {
+    fn on_a_grid(block: &Block) -> (super::super::grid::Grid, u16) {
         let geometry = screen();
         let mut grid = super::super::grid::Grid::blank(geometry.rows, geometry.cols);
         let mut line = 1u16;
@@ -4825,7 +4840,7 @@ mod tests {
         }
         grid.place_row(
             line,
-            &format!("{}  5s (\u{2191}8 \u{2193}240){RESET}", palette.dim()),
+            &format!("{}  5s (\u{2191}8 \u{2193}240){RESET}", DARK.dim()),
             &geometry,
         );
         (grid, line)
@@ -4844,80 +4859,71 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_theme_report_repaints_a_group_as_the_other_palette_would_draw_it() {
-        // The 245 of a group's rows is upstream's statusline grey and goes to
-        // 241 on a light screen; the summary under it is the dim grey, also
-        // 245 on dark, and goes to 247. A command's words go 252 -> 238 and
-        // the mark 255 -> 235. A stopped group's own line is not drawn again
-        // but recoloured, so what it names, drawn 245 on either screen, is
-        // 247 after the switch where a fresh light drawing has 245
-        // (`p5-toolstop-retint`).
-        let group = || {
-            calls()
-                .did(reads("a.txt"))
-                .exited("echo boom; echo err >&2; exit 3", 3, "boom")
-                .running(edits("d/30.txt"))
-                .stopped()
-                .group
-        };
-        let drawn = |palette: Palette| group().redraw(palette, &[]).expect("rows");
-        let (mut repainted, last) = on_a_grid(&drawn(DARK), DARK);
-        assert!(
-            repainted.retint_document(last, &LIGHT, &screen()) > 0,
-            "nothing was repainted"
-        );
-        let (fresh, _) = on_a_grid(&drawn(LIGHT), LIGHT);
-        let stopped = (1..=last)
-            .find(|&line| repainted.kind(line) == DocumentRow::ToolStopped)
-            .expect("the stopped group's own line");
-        same_cells(&repainted, &fresh, stopped - 1);
-        let named = (1..=repainted.cols())
-            .find(|&column| {
-                matches!(repainted.cell(stopped, column),
-                    Some(super::super::grid::Cell::Lead { grapheme, .. }) if grapheme == "3")
+    /// The colour of the first cell of row `line` that holds `grapheme`.
+    fn colour_of(
+        grid: &super::super::grid::Grid,
+        line: u16,
+        grapheme: &str,
+    ) -> crate::tui::check::Color {
+        (1..=grid.cols())
+            .find_map(|column| match grid.cell(line, column) {
+                Some(super::super::grid::Cell::Lead {
+                    grapheme: held,
+                    sgr,
+                    ..
+                }) if held == grapheme => sgr.color().ok(),
+                _ => None,
             })
-            .expect("the name's `30`");
-        let Some(super::super::grid::Cell::Lead { sgr, .. }) = repainted.cell(stopped, named)
-        else {
-            unreachable!()
-        };
-        assert_eq!(
-            sgr.color().ok(),
-            Some(crate::tui::check::Color::Indexed(247)),
-            "what was stopped did not move as upstream's token table moves it"
-        );
-
-        // And back: a light screen reported dark again is the dark drawing --
-        // a quoted string and a number too, which on light share 241 with the
-        // statusline, and a comment, which on dark shares its 245
-        // (`p5-toolgroup-retint-light`).
-        let group = || calls().ran("echo \"hi\" 42").closed().group;
-        let drawn = |palette: Palette| group().redraw(palette, &[]).expect("rows");
-        let (mut back, last) = on_a_grid(&drawn(LIGHT), LIGHT);
-        assert!(back.retint_document(last, &DARK, &screen()) > 0);
-        same_cells(&back, &on_a_grid(&drawn(DARK), DARK).0, last - 1);
-        // And light again, from the drawing rather than from what the dark
-        // one left on the screen.
-        assert!(back.retint_document(last, &LIGHT, &screen()) > 0);
-        same_cells(&back, &on_a_grid(&drawn(LIGHT), LIGHT).0, last - 1);
+            .expect("a cell that holds it")
     }
 
     #[test]
-    fn a_command_is_coloured_as_a_fresh_colouring_would_in_each_mode() {
-        // The colourings a group keeps are what the highlighter gives fresh,
-        // in any order of switches: a group drawn again and again is the
-        // group drawn once.
+    fn a_theme_report_repaints_a_group_as_a_light_screen_would_have_drawn_it() {
+        // Four slots are 245 on a dark screen and part on a light one: the
+        // group's own words 241, the summary's 247, a comment's 243, and what
+        // a stopped line names stays 245 (`theme.zig:155-207@v0.0.21`).
+        use crate::tui::check::Color::Indexed;
+        let block = calls()
+            .did(reads("a.txt"))
+            .exited("echo \"hi\" 42 # note", 3, "boom")
+            .running(edits("d/30.txt"))
+            .stopped()
+            .group
+            .redraw(DARK, &[])
+            .expect("rows");
+        let (dark, last) = on_a_grid(&block);
+        let mut repainted = dark.clone();
+        let (light, _) = under(Mode::Light, on_a_grid)(&block);
+        assert!(
+            repainted.retint_document(last, &screen()) > 0,
+            "nothing was repainted"
+        );
+        same_cells(&repainted, &light, last);
+        let at = |kind| {
+            (1..=last)
+                .find(|&line| light.kind(line) == kind)
+                .expect("a row")
+        };
+        let stopped = at(DocumentRow::ToolStopped);
+        for (grid, summary, own, named) in [(&dark, 245, 245, 245), (&light, 247, 241, 245)] {
+            assert_eq!(colour_of(grid, last, "s"), Indexed(summary));
+            assert_eq!(colour_of(grid, 1, "1"), Indexed(own));
+            assert_eq!(colour_of(grid, stopped, "3"), Indexed(named));
+        }
+        // And back.
+        under(Mode::Dark, ());
+        assert!(repainted.retint_document(last, &screen()) > 0);
+        same_cells(&repainted, &dark, last);
+    }
+
+    #[test]
+    fn a_groups_kept_colourings_are_what_a_fresh_one_makes() {
         let group = || calls().ran("echo \"hi\" 42").running(command("sleep 30"));
         let kept = group().group;
-        for palette in [DARK, LIGHT, DARK, LIGHT, LIGHT, DARK, DARK] {
-            assert_eq!(
-                painted(&kept, palette),
-                painted(&group().group, palette),
-                "{palette:?}"
-            );
+        for _ in 0..3 {
+            assert_eq!(painted(&kept, DARK), painted(&group().group, DARK));
         }
-        assert_eq!(kept.colours.borrow().len(), 4, "two steps in two modes");
+        assert_eq!(kept.colours.borrow().len(), 2, "two steps, once each");
     }
 
     #[test]
@@ -5760,5 +5766,57 @@ mod tests {
             ]),
             ""
         );
+    }
+
+    #[test]
+    fn a_changed_file_is_found_by_its_name_and_not_by_asking_every_row() {
+        // The row `Same::joins` finds, whatever a file is named by, and for five
+        // hundred files no more questions than for one.
+        let names = ["a", "./a", "b", "link", "dir/../b", "c"];
+        let files = [None, Some("/real/a"), Some("/real/b")];
+        let mut seed = 7usize;
+        for _ in 0..300 {
+            let mut group = ToolGroup::default();
+            for id in 0..9 {
+                let mut next = |count: usize| {
+                    seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                    (seed >> 33) % count
+                };
+                group.start(id.to_string(), writes(names[next(names.len())]));
+                if next(4) > 0 {
+                    let finished = Finished {
+                        file: files[next(files.len())].map(str::to_string),
+                        ..changed(1, 0)
+                    };
+                    assert!(group.finish(&id.to_string(), finished).is_some());
+                }
+            }
+            let mut wanted: Vec<Row<'_>> = Vec::new();
+            for (index, call) in group.calls.iter().enumerate() {
+                let same = Same::of(call);
+                match wanted.iter().position(|row| same.joins(row)) {
+                    Some(at) => wanted[at].add(call, index, 0),
+                    None => {
+                        wanted.push(Row::new(call, index, same));
+                        wanted.last_mut().expect("it").add(call, index, 0);
+                    }
+                }
+            }
+            let shape = |rows: &[Row<'_>]| -> Vec<(usize, usize, usize)> {
+                let shape = |row: &Row<'_>| (row.began, row.index, row.calls);
+                rows.iter().map(shape).collect()
+            };
+            let got = rows(&group.calls, &Retries::default(), true, false);
+            assert_eq!(shape(&got), shape(&wanted));
+        }
+
+        let mut calls = Calls::default();
+        for n in 0..500 {
+            calls = calls.call(writes(&format!("made{n}.txt")), changed(1, 0));
+        }
+        ROWS_ASKED.with(|asked| asked.set(0));
+        let block = calls.group.block(DARK);
+        assert_eq!(block.rows.len(), 502);
+        assert_eq!(ROWS_ASKED.with(std::cell::Cell::get), 0);
     }
 }

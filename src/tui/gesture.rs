@@ -174,18 +174,19 @@ impl Gestures {
         Escape::Armed
     }
 
-    /// Any keystroke but the two this module times: the exit, and the
-    /// interrupt an Escape would have confirmed, are both off. Returns whether
-    /// either was on, so the caller knows the hint row has something to take
-    /// back.
-    ///
-    /// The armed **clear** is left alone: what disarms it is the module's own
-    /// two keys and a submitted line, as it always has been.
+    /// Any keystroke but the two this module times: the exit, and what an
+    /// Escape armed, the clear and the interrupt alike, are off
+    /// (`disarmEscapeClear`, `app_input_runtime.zig:855-859@481104fd`). Returns
+    /// whether one was on, so the caller knows the hint row has something to
+    /// take back.
     pub(crate) fn other_key(&mut self) -> bool {
-        let was = self.exit_armed_at.is_some() || self.interrupt_armed_at.is_some();
-        self.exit_armed_at = None;
-        self.interrupt_armed_at = None;
-        was
+        self.escaped_at.take().is_some() | self.escape_elsewhere()
+    }
+
+    /// An Escape that a question, a menu or a screen takes. As any other key,
+    /// but a clear stays armed: a question reads it for its own draft.
+    pub(crate) fn escape_elsewhere(&mut self) -> bool {
+        self.exit_armed_at.take().is_some() | self.interrupt_armed_at.take().is_some()
     }
 
     /// Whether a Ctrl-C would leave right now.
@@ -344,6 +345,19 @@ mod tests {
             gestures.interrupt(later + Duration::from_millis(10), true, false),
             Interrupt::Leave
         );
+    }
+
+    #[test]
+    fn a_key_between_two_escapes_keeps_the_draft_and_takes_the_hint_down() {
+        // `disarmEscapeClear` (`app_input_runtime.zig:855-859@481104fd`): what
+        // was typed after the first Escape is a draft somebody is writing.
+        let mut gestures = Gestures::default();
+        let now = Instant::now();
+        assert_eq!(gestures.escape(now, false, true), Escape::Armed);
+        assert!(gestures.other_key(), "the armed clear was not reported");
+        assert!(!gestures.escape_armed(now));
+        assert_eq!(gestures.escape(now, false, true), Escape::Armed);
+        assert_eq!(gestures.escape(now, false, true), Escape::Clear);
     }
 
     #[test]

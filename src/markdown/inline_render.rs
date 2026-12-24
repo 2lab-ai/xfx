@@ -24,6 +24,11 @@ use super::unicode_classes;
 /// id counter through every writer, and reads its colours from globals; here
 /// the three travel together.
 pub(super) struct RenderContext<'a> {
+    /// Whether the text may still go on: it renders as if it ended here with
+    /// every mark it leaves open closed, so no raw mark shows and none flips
+    /// the style of what is already read (`Mode.open_end`,
+    /// `inline_render.zig:74-95@v0.0.21`). Never for text that is committed.
+    pub(super) open_end: bool,
     pub(super) styles: &'a Styles,
     /// The next OSC 8 hyperlink id. Every emitted link takes one and
     /// advances it, wrapping, so links never coalesce across wrapped rows.
@@ -99,10 +104,13 @@ fn render_inline(
     options: InlineOptions,
 ) {
     let mut tokens = Vec::new();
-    tokenize(cx, text, options.table_cell, &mut tokens);
+    let end = tokenize(cx, text, options.table_cell, &mut tokens);
 
     let mut matches = Vec::new();
     match_delimiters(&mut tokens, &mut matches);
+    if cx.open_end {
+        close_left_openers(&mut tokens, &mut matches, end);
+    }
 
     emit_tokens(cx, text, &tokens, &matches, out, options);
 }
@@ -176,12 +184,15 @@ struct Match {
     next_close: Option<u32>,
 }
 
+/// Answers where the text ends: at its end, except that open text stops in
+/// front of an address still arriving.
 fn tokenize<'t>(
     cx: &mut RenderContext<'_>,
     text: &'t [u8],
     table_cell: bool,
     tokens: &mut Vec<Token<'t>>,
-) {
+) -> usize {
+    let mut limit = text.len();
     let mut i = 0;
     let mut literal_start = 0;
     let mut link_admission_suppressed_until = 0;
@@ -197,7 +208,7 @@ fn tokenize<'t>(
     // decision rather than a second flanking rule inside the URL parser.
     let mut opening_delimiter_end = 0;
 
-    while i < text.len() {
+    while i < limit {
         let c = text[i];
         let after_opening_delimiter = i > 0 && opening_delimiter_end == i;
         if let Some(last) = last_close_bracket {
@@ -216,9 +227,24 @@ fn tokenize<'t>(
                 literal_start = i;
                 continue;
             }
+            let run = backtick_run_length(text, i);
+            if cx.open_end {
+                // Its partner may still come: a code span to the end.
+                flush_literal(text, tokens, literal_start, i);
+                tokens.push(Token::Code(&text[i + run..limit.max(i + run)]));
+                literal_start = limit;
+                break;
+            }
             // A backtick run without a partner is literal text.
-            i += backtick_run_length(text, i);
+            i += run;
             continue;
+        }
+
+        if c == b'\\' && i + 1 == limit && cx.open_end {
+            // It would escape the next byte.
+            flush_literal(text, tokens, literal_start, i);
+            literal_start = limit;
+            break;
         }
 
         if c == b'&' {
@@ -315,6 +341,16 @@ fn tokenize<'t>(
             }
         }
 
+        if cx.open_end {
+            if let Some((past, stop)) = open_link_opener(text, i, next_close_bracket) {
+                flush_literal(text, tokens, literal_start, i);
+                i = past;
+                literal_start = i;
+                limit = stop.unwrap_or(limit);
+                continue;
+            }
+        }
+
         if table_cell && c == b'<' {
             if let Some(end) = line_break_tag_end(text, i) {
                 flush_literal(text, tokens, literal_start, i);
@@ -362,6 +398,10 @@ fn tokenize<'t>(
                 if delimiter.can_open {
                     opening_delimiter_end = run_end;
                 }
+            } else if cx.open_end && run_end == limit {
+                // What a last run is depends on the byte after it.
+                flush_literal(text, tokens, literal_start, i);
+                literal_start = run_end;
             }
             i = run_end;
             continue;
@@ -369,7 +409,76 @@ fn tokenize<'t>(
 
         i += 1;
     }
-    flush_literal(text, tokens, literal_start, text.len());
+    flush_literal(text, tokens, literal_start, limit);
+    limit
+}
+
+/// Where the text goes on after a `[` or `![` at `i` whose link is still
+/// arriving, and where it stops when what has not arrived is the address: the
+/// link shows its text alone. `close` is the first `]` at or after `i`
+/// (`openEndLinkOpener`, `inline_render.zig:771-785@v0.0.21`).
+fn open_link_opener(text: &[u8], i: usize, close: Option<usize>) -> Option<(usize, Option<usize>)> {
+    let bracket = i + usize::from(text[i] == b'!');
+    if text.get(bracket) != Some(&b'[') {
+        return None;
+    }
+    let past = bracket + 1;
+    let Some(close) = close.filter(|&close| close >= bracket) else {
+        return Some((past, None));
+    };
+    (text.get(close + 1) == Some(&b'(') && destination_still_open(text, close + 2))
+        .then_some((past, Some(close)))
+}
+
+/// Whether later bytes can still finish the address that starts at `start`:
+/// [`parse_link_destination`] reached the end of the text, rather than a byte
+/// no address has. One that failed is text, as when it is committed.
+fn destination_still_open(text: &[u8], start: usize) -> bool {
+    let mut k = skip_inline_spaces(text, start);
+    if k >= text.len() {
+        return true;
+    }
+    if text[k] == b'<' {
+        let Some(close) = tu::index_of_scalar_pos(text, k + 1, b'>') else {
+            return !text[k + 1..].contains(&b'<');
+        };
+        if text[k + 1..close].contains(&b'<') {
+            return false;
+        }
+        k = close + 1;
+    } else {
+        let url_start = k;
+        let mut depth = 0usize;
+        while k < text.len() {
+            match text[k] {
+                b'\\' => k += 1,
+                byte if byte <= b' ' || byte == 0x7f => break,
+                b'(' => depth += 1,
+                b')' if depth == 0 => break,
+                b')' => depth -= 1,
+                _ => {}
+            }
+            k += 1;
+        }
+        if k >= text.len() {
+            return true;
+        }
+        if depth != 0 || k == url_start {
+            return false;
+        }
+    }
+    let after_url = k;
+    k = skip_inline_spaces(text, k);
+    if k > after_url && k < text.len() && text[k] != b')' {
+        if !matches!(text[k], b'"' | b'\'' | b'(') {
+            return false;
+        }
+        let Some(end) = link_title_end(text, k) else {
+            return true;
+        };
+        k = skip_inline_spaces(text, end);
+    }
+    k >= text.len()
 }
 
 fn flush_literal<'t>(text: &'t [u8], tokens: &mut Vec<Token<'t>>, start: usize, end: usize) {
@@ -542,11 +651,7 @@ fn match_delimiters(tokens: &mut [Token<'_>], matches: &mut Vec<Match>) {
                     } else {
                         1
                     };
-                let style = match opener.marker {
-                    b'~' => Style::Strike,
-                    _ if use_len == 2 => Style::Bold,
-                    _ => Style::Italic,
-                };
+                let style = style_of(opener.marker, use_len);
                 let match_index = matches.len() as u32;
                 matches.push(Match {
                     style,
@@ -586,6 +691,57 @@ fn match_delimiters(tokens: &mut [Token<'_>], matches: &mut Vec<Match>) {
             });
             next_seq += 1;
         }
+    }
+}
+
+/// Ends every run left open at `end`, innermost first, so the text after it
+/// has the style its marks ask for, and hides the marks the last run holds:
+/// more of them may come (`closeLeftOpeners` and `hidesFinalRun`,
+/// `inline_render.zig:1007-1034,1385-1387@v0.0.21`).
+fn close_left_openers(tokens: &mut Vec<Token<'_>>, matches: &mut Vec<Match>, end: usize) {
+    let mut closer = Delimiter {
+        marker: 0,
+        start: end,
+        orig_len: 0,
+        remaining: 0,
+        can_open: false,
+        can_close: true,
+        open_head: None,
+        close_head: None,
+        close_tail: None,
+    };
+    for token in tokens.iter_mut().rev() {
+        let Token::Delimiter(opener) = token else {
+            continue;
+        };
+        if opener.start + opener.orig_len == end {
+            opener.remaining = 0;
+        }
+        while opener.can_open && opener.remaining > 0 {
+            let use_len = opener.remaining.min(2);
+            let index = matches.len() as u32;
+            matches.push(Match {
+                style: style_of(opener.marker, use_len),
+                next_open: opener.open_head,
+                next_close: None,
+            });
+            opener.open_head = Some(index);
+            match closer.close_tail {
+                Some(tail) => matches[tail as usize].next_close = Some(index),
+                None => closer.close_head = Some(index),
+            }
+            closer.close_tail = Some(index);
+            opener.remaining -= use_len;
+        }
+    }
+    tokens.push(Token::Delimiter(closer));
+}
+
+fn style_of(marker: u8, use_len: usize) -> Style {
+    match marker {
+        b'~' => Style::Strike,
+        _ if use_len == 2 => Style::Bold,
+        _ => Style::Italic,
     }
 }
 
@@ -637,17 +793,21 @@ fn emit_tokens(
                     out.extend_from_slice(content);
                 }
                 out.extend_from_slice(cx.styles.inline_code_close().as_bytes());
+                restore_heading_colour(cx.styles, out, options);
             }
             Token::Link {
                 link,
                 visible_prefix,
-            } => emit_inline_link(
-                cx,
-                out,
-                link,
-                options.restore_underline_after_link,
-                *visible_prefix,
-            ),
+            } => {
+                emit_inline_link(
+                    cx,
+                    out,
+                    link,
+                    options.restore_underline_after_link,
+                    *visible_prefix,
+                );
+                restore_heading_colour(cx.styles, out, options);
+            }
             Token::Footnote(number) => write_footnote_marker(out, *number),
             Token::LineBreak => emit_line_break(out, &depth, options),
             Token::Delimiter(delimiter) => {
@@ -668,6 +828,15 @@ fn emit_tokens(
                 }
             }
         }
+    }
+}
+
+/// Code or a link in a heading closed with its own colour the heading's, so
+/// that is opened again (`restore_after_close`, `inline_render.zig:25-33@v0.0.21`).
+fn restore_heading_colour(styles: &Styles, out: &mut Vec<u8>, options: InlineOptions) {
+    // Only a heading holds back bold.
+    if options.suppress_bold {
+        out.extend_from_slice(styles.active().heading_open.as_bytes());
     }
 }
 
@@ -1310,6 +1479,13 @@ fn parse_bare_url(
         end,
         destination_prefix: b"",
         label_mode: LabelMode::Escaped,
+    })
+}
+
+/// The next bare address in `text`, by the rule an answer's links are found.
+pub(crate) fn next_bare_url(text: &str) -> Option<std::ops::Range<usize>> {
+    text.match_indices("http").find_map(|(start, _)| {
+        parse_bare_url(text.as_bytes(), start, false).map(|link| start..link.end)
     })
 }
 

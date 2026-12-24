@@ -1,28 +1,31 @@
-//! `/fork`'s menu: the session's prompts, oldest first, in the band under the
-//! composer.
+//! `/fork`'s menu: where the fork ends, before one of the session's prompts or
+//! at the session as it stands, in the band under the composer.
 //!
-//! Upstream's Fork menu (`vercel-labs/fx@481104fd`, commit `e4348723`; state
-//! `ForkMenu`, `src/core/app/app_session_runtime.zig:573-600`, rows
-//! `src/ui/footer/fork_menu_presentation.zig`, key help
-//! `src/ui/footer/input_presentation.zig:704-735`), in the slot `/model`'s
-//! menu uses ([`super::model_menu`]): between the rule under the composer and
-//! the bottom rule, with its own key help where the hint row was.
+//! Upstream's Fork menu (`vercel-labs/fx` v0.0.21; state `ForkMenu`,
+//! `src/core/session/session_persistence.zig`, rows and key help
+//! `src/ui/footer/fork_menu_presentation.zig`), in the slot `/model`'s menu
+//! uses ([`super::model_menu`]): between the rule under the composer and the
+//! bottom rule, with its own key help where the hint row was.
 //!
 //! Like `/effort`'s menu it is **not** a view of the composer: it reads no
 //! search, and an edit to the composer closes it while the edit still applies
-//! (`dismissActiveMenusForComposerEdit`, `app_input_runtime.zig:1984-1990`).
-//! Only the keys [`ForkAction::of`] names are taken out of the stream.
+//! (`dismissActiveMenusForComposerEdit`, `app_input_runtime.zig`). Only the
+//! keys [`ForkAction::of`] names are taken out of the stream.
 //!
 //! # What it looks like
 //!
-//! No title. Each prompt in at most three rows, two cells in, broken at its
-//! own line breaks and after the last blank that fits, the third row of a
-//! longer one cut one cell short and ended with `…`
-//! ([`message_layout`]); the selected prompt's rows bold, the rest dim. It
-//! opens on the newest, with the newest rows in view, and Up and Down stop at
-//! either end rather than wrap. At most six prompts' worth of rows, eighteen,
-//! are shown; the window moves only as far as it must to keep the selected
-//! prompt whole.
+//! `Fork N` and what to do, a blank row, then each prompt under its number,
+//! oldest first, in at most three rows, broken at its own line breaks and
+//! after the last blank that fits, the third row of a longer one cut one cell
+//! short and ended with `…` ([`message_layout`]). A blank row stands between
+//! two of them. Under the newest is the row that forks the session as it
+//! stands, which the menu opens on. The selected row is bold, the rest dim.
+//! Up and Down stop at either end rather than wrap. At most six prompts'
+//! worth of rows are shown; the window moves only as far as it must to keep
+//! the selected row whole, and never starts on a blank one.
+//!
+//! Upstream asks after Enter whether the fork takes copies of the session's
+//! subagents. xfx has none.
 //!
 //! # Where the text comes from
 //!
@@ -39,9 +42,26 @@ use super::theme::Palette;
 /// `render_input.zig:439`).
 const PROMPT_ROWS: usize = 3;
 
-/// The most rows the menu is given: six prompts of three rows
-/// (`max_inline_rows`, `fork_menu_presentation.zig:11`).
-const MOST_ROWS: u16 = 6 * PROMPT_ROWS as u16;
+/// The header row, and the blank one under it.
+const HEADER_ROWS: usize = 1;
+const TOP_GAP_ROWS: usize = 1;
+
+/// The most rows the menu is given: its header, six prompts of three rows with
+/// a blank one under each, and the row below them (`max_inline_rows`).
+const MOST_ROWS: u16 = (HEADER_ROWS + TOP_GAP_ROWS + 6 * (PROMPT_ROWS + 1) + 1) as u16;
+
+/// What the header says beside the count, where it fits whole.
+const SUBTITLE: &str = "Select a prompt to fork before";
+
+/// A prompt with no text, such as a picture alone.
+const EMPTY_PROMPT: &str = "(empty prompt)";
+
+/// The row below the newest prompt, which forks the session as it stands.
+const AS_IT_STANDS: &str = "Fork at this exact point";
+
+/// The fewest cells of text beside a prompt's number; without them the
+/// numbers go.
+const LEAST_TEXT: usize = 4;
 
 /// The band's rows the menu cannot have, before the composer's extra rows
 /// are added to them (`inlinePickerRowBudgetCapped`'s `fixed_rows`,
@@ -51,10 +71,6 @@ const FIXED_ROWS: u16 = 5;
 /// The document rows left on any screen tall enough to have them
 /// (`minimum_transcript_rows`, `picker_presentation.zig:800`).
 const MINIMUM_TRANSCRIPT_ROWS: u16 = 5;
-
-/// What every row starts with on a screen wider than four cells
-/// (`indentWidth`, `fork_menu_presentation.zig:13-15`).
-const INDENT: u16 = 2;
 
 /// What ends the last row of a prompt that does not fit.
 const ELLIPSIS: char = '\u{2026}';
@@ -102,16 +118,16 @@ pub(crate) enum ForkPoints {
 /// where an edit closes the menu.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ForkAction {
-    /// The prompt before, stopping at the oldest. Up, `C-k`.
+    /// The row before, stopping at the oldest prompt. Up, `C-k`.
     Up,
-    /// The prompt after, stopping at the newest. Down, `C-j`.
+    /// The row after, stopping at the one below the newest. Down, `C-j`.
     Down,
     /// A page of the composer's row cap, `true` for down, clamped as a step
     /// is (`move` clamps any delta, `app_session_runtime.zig:588-592`). Page
     /// Up and Page Down.
     Page(bool),
-    /// Fork before the selected prompt (`submitForkMenuSelection`,
-    /// `app_input_runtime.zig:1667-1690`). Enter.
+    /// Fork at the selected row (`submitForkMenuSelection`,
+    /// `app_input_runtime.zig`). Enter.
     Fork,
 }
 
@@ -138,87 +154,101 @@ impl ForkAction {
 pub(crate) struct ForkMenu {
     /// The prompts, oldest first.
     points: Vec<ForkPoint>,
-    /// The selected one.
+    /// The selected row: a prompt's index, or their count for the row below
+    /// the newest one.
     selected: usize,
-    /// The first menu row shown, counted over every prompt's rows. Past the
-    /// end when it opens, which shows the newest
-    /// (`window_start = maxInt`, `app_session_runtime.zig:578`).
+    /// The first of the menu's lines shown, counted over every row's. Past the
+    /// end when it opens, which shows the newest.
     window_start: usize,
 }
 
 impl ForkMenu {
-    /// The menu over `points`, the newest selected (`openForkMenu`,
-    /// `app_session_runtime.zig:2091-2093`); `None` when there is none, which
-    /// has no menu.
+    /// The menu over `points`, the row below the newest selected
+    /// (`openForkMenu`, `app_session_runtime.zig`); `None` when there is none,
+    /// which has no menu.
     pub(crate) fn open(points: Vec<ForkPoint>) -> Option<Self> {
-        let selected = points.len().checked_sub(1)?;
-        Some(Self {
+        (!points.is_empty()).then_some(Self {
+            selected: points.len(),
             points,
-            selected,
             window_start: usize::MAX,
         })
     }
 
-    /// The selected prompt.
-    pub(crate) fn selected(&self) -> &ForkPoint {
-        &self.points[self.selected]
+    /// The prompt to fork before, or `None` on the row that forks the session
+    /// as it stands (`forksAsItStands`).
+    pub(crate) fn selected(&self) -> Option<&ForkPoint> {
+        self.points.get(self.selected)
     }
 
-    /// Moves the selection `delta` prompts, stopping at the oldest and the
-    /// newest, and the window only as far as it takes to show the selected
-    /// prompt whole in `budget` rows of a `cols`-wide screen (`move` and
-    /// `routeForkMenuMove`, `app_session_runtime.zig:588-592`,
-    /// `input_completion_runtime.zig:506-517`). Whether anything changed.
+    /// Moves the selection `delta` rows, stopping at either end, and the
+    /// window only as far as it takes to show the selected row whole in
+    /// `budget` rows of a `cols`-wide screen (`routeForkMenuMove`,
+    /// `input_completion_runtime.zig`). Whether anything changed.
     pub(crate) fn step_by(&mut self, delta: i64, cols: u16, budget: u16) -> bool {
-        let last = i64::try_from(self.points.len().saturating_sub(1)).unwrap_or(i64::MAX);
+        // From the lines the screen shows, which are others once it shrank.
+        self.window_start = self.first_line(cols, budget);
+        let last = i64::try_from(self.points.len()).unwrap_or(i64::MAX);
         let at = i64::try_from(self.selected).unwrap_or(0);
         let next = usize::try_from(at.saturating_add(delta).clamp(0, last)).unwrap_or(0);
         let before = (self.selected, self.window_start);
         self.selected = next;
-        self.window_start = self.first_row(cols, budget);
+        self.window_start = self.first_line(cols, budget);
         before != (self.selected, self.window_start)
     }
 
     /// The rows the menu takes on a `cols`-wide screen `terminal_rows` tall
     /// whose composer is `input_extra` rows taller than one (`menuRowCount`,
-    /// `fork_menu_presentation.zig:39-41`, under
-    /// `inlinePickerRowBudgetCapped`, `surface_frame.zig:583-588`).
+    /// under `inlinePickerRowBudgetCapped`).
     pub(crate) fn height(&self, cols: u16, terminal_rows: u16, input_extra: u16) -> u16 {
-        let total = self.measure(cols).total;
-        let budget = row_budget(terminal_rows, input_extra);
-        u16::try_from(total).map_or(budget, |total| total.min(budget))
+        let budget = usize::from(row_budget(terminal_rows, input_extra));
+        let head = head_rows(budget);
+        let body = self.measure(cols).total.min(budget - head);
+        u16::try_from(head + body).unwrap_or(u16::MAX)
     }
 
     /// The rows the band gives the menu's window on such a screen, whatever
-    /// the menu holds: what a move scrolls against
-    /// (`inlineMenuRowBudget(app, max_inline_rows)`,
-    /// `input_completion_runtime.zig:514`).
+    /// the menu holds: what a move scrolls against.
     pub(crate) fn budget(terminal_rows: u16, input_extra: u16) -> u16 {
         row_budget(terminal_rows, input_extra)
     }
 
     /// The menu's rows in `max_rows` rows of a `cols`-wide screen, top first
-    /// (`composeForkMenuRow`, `fork_menu_presentation.zig:54-78`): exactly as
-    /// many as [`Self::height`] gave the band when `max_rows` is that height.
+    /// (`composeForkMenuRow`): exactly as many as [`Self::height`] gave the
+    /// band when `max_rows` is that height.
     pub(crate) fn rows(&self, cols: u16, max_rows: u16, palette: Palette) -> Vec<String> {
-        let shown = usize::from(max_rows).min(self.measure(cols).total);
-        let mut rows = vec![String::new(); shown];
-        if cols == 0 {
+        let budget = usize::from(max_rows);
+        let head = head_rows(budget);
+        let total = self.measure(cols).total;
+        let mut rows = vec![String::new(); head + total.min(budget - head)];
+        if cols == 0 || rows.is_empty() {
             return rows;
         }
-        let start = self.first_row(cols, max_rows);
-        let indent = " ".repeat(usize::from(indent(cols)));
+        if head > 0 {
+            rows[0] = self.header(cols, palette);
+        }
+        let columns = Columns::of(self.points.len(), cols);
+        let indent = " ".repeat(columns.indent);
+        let start = self.first_line(cols, max_rows);
         let mut line = 0usize;
-        for (index, point) in self.points.iter().enumerate() {
-            let layout = message_layout(&point.prompt, content_width(cols), PROMPT_ROWS);
-            for text in layout.painted() {
-                if let Some(row) = line.checked_sub(start).and_then(|slot| rows.get_mut(slot)) {
-                    let style = if index == self.selected {
-                        palette.subtitle()
-                    } else {
-                        palette.dim()
-                    };
-                    *row = format!("{indent}{style}{text}{}", palette.reset());
+        for index in 0..=self.points.len() {
+            line += usize::from(index > 0);
+            let style = if index == self.selected {
+                palette.subtitle()
+            } else {
+                palette.dim()
+            };
+            for (at, text) in self
+                .layout(index, columns.text)
+                .painted()
+                .iter()
+                .enumerate()
+            {
+                let slot = line.checked_sub(start).map(|slot| slot + head);
+                if let Some(row) = slot.and_then(|slot| rows.get_mut(slot)) {
+                    // The row below the newest prompt has no number.
+                    let number = (at == 0 && index < self.points.len()).then_some(index + 1);
+                    let number = columns.gutter(number);
+                    *row = format!("{indent}{style}{number}{text}{}", palette.reset());
                 }
                 line += 1;
             }
@@ -226,12 +256,36 @@ impl ForkMenu {
         rows
     }
 
-    /// The first row in view: [`Self::window_start`], moved only as far as it
-    /// takes to show the whole selected prompt in `budget` rows, so the list
-    /// scrolls at its edges (`windowStart`, `fork_menu_presentation.zig:45-52`).
-    fn first_row(&self, cols: u16, budget: u16) -> usize {
+    /// `Fork N`, and what to do where that fits whole (`composeHeaderRow`).
+    fn header(&self, cols: u16, palette: Palette) -> String {
+        let title = format!("Fork {}", self.points.len());
+        let shown = super::frame::clip(&title, cols);
+        let mut row = format!("{}{shown}{}", palette.subtitle(), palette.reset());
+        if title.len() + 2 + SUBTITLE.len() <= usize::from(cols) {
+            row.push_str(&format!("  {}{SUBTITLE}{}", palette.dim(), palette.reset()));
+        }
+        row
+    }
+
+    /// Row `index` in lines of `width` cells: a prompt, or below the newest
+    /// what forks the session as it stands.
+    fn layout(&self, index: usize, width: usize) -> Layout {
+        let text = match self.points.get(index).map(|point| point.prompt.as_str()) {
+            None => AS_IT_STANDS,
+            Some(prompt) if prompt.trim_matches([' ', '\t', '\r', '\n']).is_empty() => EMPTY_PROMPT,
+            Some(prompt) => prompt,
+        };
+        message_layout(text, width, PROMPT_ROWS)
+    }
+
+    /// The first line in view: [`Self::window_start`], moved only as far as it
+    /// takes to show the whole selected row in a menu of `budget` rows, so the
+    /// list scrolls at its edges, and past a blank one it would start on
+    /// (`listWindowStart`).
+    fn first_line(&self, cols: u16, budget: u16) -> usize {
         let lines = self.measure(cols);
-        let height = usize::from(budget).min(lines.total);
+        let budget = usize::from(budget);
+        let height = (budget - head_rows(budget)).min(lines.total);
         let mut start = self.window_start.min(lines.total - height);
         if lines.selected_start < start {
             start = lines.selected_start;
@@ -239,19 +293,23 @@ impl ForkMenu {
         if lines.selected_end > start + height {
             start = lines.selected_start.min(lines.selected_end - height);
         }
-        start
+        start + usize::from(lines.gaps.binary_search(&start).is_ok())
     }
 
-    /// How many rows every prompt takes, and where the selected one's are
-    /// (`Lines.measure`, `fork_menu_presentation.zig:28-36`).
+    /// How many lines the rows take, and where the selected one's and the
+    /// blank ones are (`Lines.measure`).
     fn measure(&self, cols: u16) -> Lines {
-        let width = content_width(cols);
+        let columns = Columns::of(self.points.len(), cols);
         let mut lines = Lines::default();
-        for (index, point) in self.points.iter().enumerate() {
+        for index in 0..=self.points.len() {
+            if index > 0 {
+                lines.gaps.push(lines.total);
+                lines.total += 1;
+            }
             if index == self.selected {
                 lines.selected_start = lines.total;
             }
-            lines.total += message_layout(&point.prompt, width, PROMPT_ROWS).rows.len();
+            lines.total += self.layout(index, columns.text).rows.len();
             if index == self.selected {
                 lines.selected_end = lines.total;
             }
@@ -260,26 +318,63 @@ impl ForkMenu {
     }
 }
 
-/// The menu's rows, every prompt's in order, and where the selected one sits.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+/// The rows above the list in a menu of `budget`: the header where there are
+/// two, and the blank row under it where there are three.
+fn head_rows(budget: usize) -> usize {
+    match budget {
+        0 | 1 => 0,
+        2 => HEADER_ROWS,
+        _ => HEADER_ROWS + TOP_GAP_ROWS,
+    }
+}
+
+/// The menu's lines, every row's in order.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct Lines {
     total: usize,
     selected_start: usize,
     selected_end: usize,
+    /// The blank ones between two rows, in order.
+    gaps: Vec<usize>,
 }
 
-/// The cells a row's text may take on a `cols`-wide screen: the width less
-/// the indent (`promptLayout`, `fork_menu_presentation.zig:17-19`).
-fn content_width(cols: u16) -> usize {
-    usize::from(cols.saturating_sub(indent(cols)))
+/// Where a row's number and its text stand on a `cols`-wide screen
+/// (`Columns.of`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Columns {
+    indent: usize,
+    /// The cells of the number and the two after it, or none.
+    number: usize,
+    text: usize,
 }
 
-/// Two cells on a screen wider than four, none otherwise (`indentWidth`).
-fn indent(cols: u16) -> u16 {
-    if cols > 4 {
-        INDENT
-    } else {
-        0
+impl Columns {
+    fn of(count: usize, cols: u16) -> Self {
+        let width = usize::from(cols);
+        let indent = if width > 4 { 2 } else { 0 };
+        let margin = usize::from(width > 8);
+        let gutter = count.to_string().len() + 2;
+        let number = if width >= indent + gutter + LEAST_TEXT + margin {
+            gutter
+        } else {
+            0
+        };
+        let text = width.saturating_sub(indent + number + margin).max(1);
+        Self {
+            indent,
+            number,
+            text,
+        }
+    }
+
+    /// The number's cells: `number` on a prompt's first line, blank elsewhere.
+    fn gutter(&self, number: Option<usize>) -> String {
+        match number {
+            Some(number) if self.number > 0 => {
+                format!("{number:>digits$}  ", digits = self.number - 2)
+            }
+            _ => " ".repeat(self.number),
+        }
     }
 }
 
@@ -321,13 +416,14 @@ impl Layout {
 }
 
 /// `message` in at most `row_limit` rows of `width` cells
-/// (`steering_message_layout`, `render_input.zig:466-525@481104fd`, with no
-/// boundary to wait for).
+/// (`steering_message_layout`, `render_input.zig` v0.0.21, with no boundary to
+/// wait for, and `promptLayout`'s cut of the last row's blanks).
 ///
 /// A row ends at a line break -- `\n`, `\r` or `\r\n` -- or where the next
 /// character would not fit: there, at the blanks that follow when it is one,
 /// and otherwise back at the last blank of the row, when the row has one past
-/// its first character. A tab is one cell. A prompt that goes on past the
+/// its first character. Lines of blanks alone take no row, and a row broken at
+/// a blank ends at its last word. A tab is one cell. A prompt that goes on past the
 /// last row, or a character too wide for a row of its own, ends the layout
 /// with that row as it broke, but no further than where the cells it held
 /// were still fewer than the width, so the `…` fits after it.
@@ -345,7 +441,8 @@ pub(crate) fn message_layout(message: &str, width: usize, row_limit: usize) -> L
         width,
         truncated: false,
     };
-    let mut offset = 0usize;
+    let text = skip_blank_lines(bytes, 0);
+    let mut offset = if text == bytes.len() { 0 } else { text };
     while layout.rows.len() < limit {
         let start = offset;
         let mut used = 0usize;
@@ -373,21 +470,24 @@ pub(crate) fn message_layout(message: &str, width: usize, row_limit: usize) -> L
             }
         }
         let mut end = offset;
-        let soft = blank(offset);
+        let mut soft = blank(offset);
         while blank(offset) {
             offset += 1;
         }
         let hard = line_break(offset);
         if hard {
-            let carriage = bytes[offset] == b'\r';
-            offset += 1;
-            if carriage && bytes.get(offset) == Some(&b'\n') {
-                offset += 1;
-            }
+            offset = skip_blank_lines(bytes, past_line_break(bytes, offset));
         } else if !soft && offset < bytes.len() {
             if let Some(at) = last_blank.filter(|at| *at > start) {
                 end = at;
                 offset = at + 1;
+                soft = true;
+            }
+        }
+        if soft {
+            let words = message[start..end].trim_end_matches([' ', '\t']).len();
+            if words > 0 {
+                end = start + words;
             }
         }
         layout.rows.push(message[start..end].to_string());
@@ -396,13 +496,38 @@ pub(crate) fn message_layout(message: &str, width: usize, row_limit: usize) -> L
         }
         if layout.rows.len() == limit || (!hard && end == start) {
             if let Some(last) = layout.rows.last_mut() {
-                *last = message[start..end.min(ellipsis_end)].to_string();
+                let cut = &message[start..end.min(ellipsis_end)];
+                *last = cut.trim_end_matches([' ', '\t']).to_string();
             }
             layout.truncated = true;
             break;
         }
     }
     layout
+}
+
+/// The offset past the line break at `at`.
+fn past_line_break(bytes: &[u8], at: usize) -> usize {
+    let pair = bytes.get(at..at + 2) == Some(b"\r\n");
+    at + 1 + usize::from(pair)
+}
+
+/// The offset past the lines of blanks alone that begin at `start`
+/// (`skipBlankLines`).
+fn skip_blank_lines(bytes: &[u8], start: usize) -> usize {
+    let mut offset = start;
+    loop {
+        let blanks = bytes[offset..]
+            .iter()
+            .take_while(|byte| matches!(byte, b' ' | b'\t'))
+            .count();
+        let end = offset + blanks;
+        match bytes.get(end) {
+            None => return end,
+            Some(b'\n' | b'\r') => offset = past_line_break(bytes, end),
+            Some(_) => return offset,
+        }
+    }
 }
 
 /// The rows a screen `terminal_rows` tall gives the menu when its composer is
@@ -467,9 +592,23 @@ mod tests {
         (text, selected)
     }
 
+    /// The menu's rows in `budget` rows of a `cols`-wide screen.
+    fn shown(menu: &ForkMenu, cols: u16, budget: u16) -> Vec<(String, bool)> {
+        let rows = menu.rows(cols, budget, PALETTE);
+        rows.iter().map(|row| read(row)).collect()
+    }
+
+    /// Those rows' text, blanks at the end taken off.
+    fn text(menu: &ForkMenu, cols: u16, budget: u16) -> Vec<String> {
+        let rows = shown(menu, cols, budget);
+        rows.iter()
+            .map(|(row, _)| row.trim_end().to_string())
+            .collect()
+    }
+
     #[test]
     fn each_prompt_shows_in_at_most_three_rows_and_a_cut_one_ends_with_an_ellipsis() {
-        // Upstream's own case (`fork_menu_presentation.zig:103-117@481104fd`).
+        // Upstream's own case (`fork_menu_presentation.zig` v0.0.21).
         let menu = menu(
             &[
                 (
@@ -480,71 +619,133 @@ mod tests {
             ],
             1,
         );
-        assert_eq!(menu.height(16, 40, 0), 5);
-        let rows: Vec<(String, bool)> = menu
-            .rows(16, MOST_ROWS, PALETTE)
-            .iter()
-            .map(|row| read(row))
-            .collect();
+        assert_eq!(menu.height(20, 60, 0), 11);
+        let rows = shown(&menu, 20, MOST_ROWS);
         assert_eq!(
-            rows,
+            rows.iter().map(|row| row.0.as_str()).collect::<Vec<_>>(),
             [
-                ("  one two three".to_string(), false),
-                ("  four five six".to_string(), false),
-                ("  seven eight\u{2026}".to_string(), false),
-                ("  short".to_string(), true),
-                ("  second line".to_string(), true),
+                "Fork 2",
+                "",
+                "  1  one two three",
+                "     four five six",
+                "     seven eight\u{2026}",
+                "",
+                "  2  short",
+                "     second line",
+                "",
+                "     Fork at this",
+                "     exact point",
             ]
         );
+        let bold = |at: &usize| rows[*at].1;
+        assert_eq!((0..11).filter(bold).collect::<Vec<_>>(), [0, 6, 7]);
     }
 
     #[test]
-    fn it_opens_on_the_newest_at_the_bottom_and_scrolls_only_past_an_edge() {
-        // Upstream's own case (`fork_menu_presentation.zig:119-151@481104fd`).
+    fn it_opens_under_the_newest_prompt_and_scrolls_only_past_an_edge() {
+        // Upstream's own case (`fork_menu_presentation.zig` v0.0.21, D119).
         let mut menu = ForkMenu::open(vec![
             point(1, "first"),
             point(2, "second"),
             point(3, "third"),
         ])
         .expect("points");
-        let rows = |menu: &ForkMenu, budget: u16| -> Vec<(String, bool)> {
-            menu.rows(40, budget, PALETTE)
-                .iter()
-                .map(|row| read(row))
-                .collect()
-        };
+        assert_eq!(menu.selected(), None, "the session as it stands");
+        let rows = shown(&menu, 40, 9);
         assert_eq!(
-            rows(&menu, 3),
+            text(&menu, 40, 9),
             [
-                ("  first".to_string(), false),
-                ("  second".to_string(), false),
-                ("  third".to_string(), true),
+                "Fork 3  Select a prompt to fork before",
+                "",
+                "  1  first",
+                "",
+                "  2  second",
+                "",
+                "  3  third",
+                "",
+                "     Fork at this exact point",
             ]
         );
-        // Two rows show the two newest; moving up keeps them until the
-        // selection passes the top, then the list scrolls by one -- and it
-        // stops at the oldest.
+        let bold = |at: &usize| rows[*at].1;
+        assert_eq!((0..9).filter(bold).collect::<Vec<_>>(), [0, 8]);
+        // Five rows show two of them: moving up keeps them until the
+        // selection passes the top, then the list scrolls -- and it stops at
+        // the oldest.
         let tops = |menu: &ForkMenu| {
-            let shown = rows(menu, 2);
-            (shown[0].0.clone(), shown[1].0.clone())
+            let rows = text(menu, 40, 5);
+            assert_eq!(rows[3], "");
+            (rows[2].clone(), rows[4].clone())
         };
-        assert_eq!(tops(&menu), ("  second".to_string(), "  third".to_string()));
-        for (delta, top, bottom) in [
-            (-1, "  second", "  third"),
-            (-1, "  first", "  second"),
-            (-1, "  first", "  second"),
-            (1, "  first", "  second"),
+        let last = "     Fork at this exact point";
+        assert_eq!(tops(&menu), ("  3  third".into(), last.into()));
+        for (delta, turn, top, bottom) in [
+            (-1, 3, "  3  third", last),
+            (-1, 2, "  2  second", "  3  third"),
+            (-1, 1, "  1  first", "  2  second"),
+            (-1, 1, "  1  first", "  2  second"),
+            (1, 2, "  1  first", "  2  second"),
         ] {
-            menu.step_by(delta, 40, 2);
+            menu.step_by(delta, 40, 5);
+            assert_eq!(menu.selected().map(|point| point.turn), Some(turn));
             assert_eq!(tops(&menu), (top.to_string(), bottom.to_string()));
         }
-        assert_eq!(menu.selected().turn, 2);
-        assert!(menu.step_by(-5, 40, 2));
-        assert_eq!(menu.selected().turn, 1);
-        assert!(
-            !menu.step_by(-1, 40, 2),
-            "a step past the oldest changed something"
+        assert!(menu.step_by(-5, 40, 5));
+        assert!(!menu.step_by(-1, 40, 5), "a step past the oldest");
+        assert!(menu.step_by(9, 40, 5));
+        assert_eq!(menu.selected(), None);
+        assert!(!menu.step_by(1, 40, 5), "a step past the last row");
+    }
+
+    #[test]
+    fn it_drops_what_does_not_fit_and_never_starts_on_a_blank_row() {
+        // Upstream's own cases (`fork_menu_presentation.zig` v0.0.21).
+        let few = menu(
+            &[(1, "Fix login bug"), (2, "a\nb"), (3, "Update readme")],
+            2,
         );
+        assert_eq!(text(&few, 32, MOST_ROWS)[0], "Fork 3");
+        let two = [
+            "Fork 3  Select a prompt to fork before",
+            "  3  Update readme",
+        ];
+        assert_eq!(text(&few, 80, 2), two);
+        assert_eq!(text(&few, 80, 1), ["  3  Update readme"]);
+        // Ten columns have no room for a number beside four cells of text.
+        assert_eq!(text(&few, 9, 3)[2], "  Update");
+
+        // Ten rows end at the last one, where the window would start on the
+        // blank row above the second prompt: it starts on that prompt, and
+        // the menu keeps its height.
+        let long = format!("second prompt {}", "wraps across rows ".repeat(12));
+        let opened = ForkMenu::open(vec![
+            point(1, "first prompt"),
+            point(2, &long),
+            point(3, "third prompt"),
+        ])
+        .expect("points");
+        let rows = text(&opened, 40, 10);
+        assert_eq!(rows.len(), 10);
+        assert!(rows[2].starts_with("  2  second prompt"), "{rows:?}");
+        assert_eq!(rows[6], "  3  third prompt");
+        assert_eq!(rows[8..], ["     Fork at this exact point", ""]);
+    }
+
+    #[test]
+    fn a_prompts_blank_lines_take_no_row_and_one_with_no_text_says_so() {
+        let menu = menu(
+            &[(1, "\n \nLine one\n\n\nLine four\n"), (12, "   \n\t\n  ")],
+            1,
+        );
+        let rows = text(&menu, 40, MOST_ROWS);
+        let list = [
+            "  1  Line one",
+            "     Line four",
+            "",
+            "  2  (empty prompt)",
+            "",
+            "     Fork at this exact point",
+        ];
+        assert_eq!(rows[2..], list);
     }
 
     #[test]
@@ -567,6 +768,8 @@ mod tests {
         let layout = message_layout("abcdefghijklmnopq", 5, 3);
         assert_eq!(layout.painted(), ["abcde", "fghij", "klmn\u{2026}"]);
         // A character too wide for a row of its own ends the layout there.
+        let layout = message_layout("one   two", 5, 3);
+        assert_eq!(layout.painted(), ["one", "two"]);
         let layout = message_layout("a\u{4e00}b", 1, 3);
         assert_eq!(layout.painted(), ["a", "\u{2026}"]);
         // Wide characters are two cells each.
@@ -581,11 +784,10 @@ mod tests {
         // swallow the very sequence this looks for.
         let menu = menu(&[(1, "x\u{1b}]0;pwned\u{7}y\u{9b}31m\u{1b}[2Jz")], 0);
         let rows = menu.rows(80, MOST_ROWS, PALETTE);
-        assert_eq!(rows.len(), 1);
-        let payload = rows[0]
-            .strip_prefix(&format!("  {}", PALETTE.subtitle()))
+        let payload = rows[2]
+            .strip_prefix(&format!("  {}1  ", PALETTE.subtitle()))
             .and_then(|row| row.strip_suffix(PALETTE.reset()))
-            .expect("the indent, the selected style, the text, the reset");
+            .expect("the indent, the selected style, the number, the text, the reset");
         assert_eq!(payload, "x ]0;pwned y 31m [2Jz");
     }
 
@@ -605,14 +807,15 @@ mod tests {
 
     #[test]
     fn the_band_gives_it_at_most_six_prompts_of_rows_and_never_none() {
-        assert_eq!(row_budget(40, 0), MOST_ROWS);
+        assert_eq!((row_budget(40, 0), MOST_ROWS), (27, 27));
+        assert_eq!(row_budget(36, 0), 26);
         assert_eq!(row_budget(12, 0), 2);
         assert_eq!(row_budget(5, 0), 1);
         assert_eq!(
             ForkMenu::open(vec![point(1, "x")])
                 .expect("one")
                 .height(120, 40, 0),
-            1
+            5
         );
     }
 }

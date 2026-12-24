@@ -85,13 +85,13 @@ pub const SLASH_COMMANDS: &[&str] = &[
     "/trace",
     "/compact",
     "/settings",
-    "/alias",
     "/credits",
     "/paste",
     "/fast",
     "/ultrafast",
     "/statusline",
     "/sound",
+    "/theme",
     "/workspace",
     "/version",
     "/quit",
@@ -118,6 +118,14 @@ pub struct SlashSpec {
     /// grow by one when it is added. What it does is make the parser answer it and
     /// the completion menu offer the command it belongs to.
     pub aliases: &'static [&'static str],
+    /// The name with the forms the command answers: upstream's `help_entry`
+    /// (`src/builtins/commands.zig:1053-1112@v0.0.21`), less the forms xfx
+    /// refuses.
+    ///
+    /// Not drawn. The TUI's `/help` searches it (`helpCatalogSpecMatch`,
+    /// `command_specs.zig:1381-1400@v0.0.21`), so `reject` finds `/mcp` and
+    /// `llmux` finds `/provider`.
+    pub help_entry: &'static str,
     /// The single line `/help` prints beside the name, and the menu beside it.
     pub summary: &'static str,
     /// The group the completion menu files it under, at the right of its row,
@@ -136,6 +144,10 @@ pub struct SlashSpec {
     /// takes an argument leaves the caret past a space, and completing one that
     /// does not leaves it at the end of the name.
     pub has_args: bool,
+    /// Whether Enter on the command in the menu writes its name and waits for
+    /// the argument: it does nothing useful bare, or its list opens there
+    /// (`enterOpensArgumentList`, `app_input_runtime.zig:4618-4626@v0.0.21`).
+    pub requires_args: bool,
 }
 
 /// Every canonical command, in the order `/help` lists them, with everything
@@ -147,112 +159,114 @@ pub struct SlashSpec {
 /// would be a command surface that answers differently depending on where you
 /// asked -- which is the one thing a command surface must never be.
 ///
-/// **Upstream's order, upstream's categories, and upstream's words where the
-/// command is upstream's command** (`vercel-labs/fx@c1db9191
-/// src/builtins/commands.zig:463-499`), because the menu shows all three. The
-/// rows xfx does not have are absent rather than stubbed. One summary stays
-/// xfx's own, because upstream's sentence describes something this command
-/// does not do: `/model` (upstream chooses a reasoning effort as well,
-/// `:478`; xfx sends none). `/clear`, `/new` and `/reset` are one operation, as
-/// upstream's are (`app_commands.zig:667-680`), and carry upstream's three
-/// sentences (`:464-466`). `/provider` is upstream's row whole -- name, `/setup`
-/// alias, sentence and category (`:472`) -- and is the one whose sentence
-/// promises more than xfx's picker shows: the provider column is there, the
-/// sign-in columns after it are deferred and absent, as
-/// `docs/parity.md` says.
-/// `/permissions` is upstream's sentence with this product's name in it
-/// (`:479`). `/stats` keeps upstream's sentence although what it prints is the
-/// terminal writer's counters rather than tokens: so does upstream's
-/// (`commandShowStats`, `app_commands.zig:1009-1022`), and the description is
-/// the one the menu shows beside the name.
+/// **Upstream's order, categories and words** (`slash_specs_src`,
+/// `src/builtins/commands.zig:1053-1112@v0.0.21`), because the menu shows all
+/// three. The commands xfx does not have are absent rather than stubbed.
+/// `docs/parity.md` says where a word is xfx's own and why.
 #[rustfmt::skip]
 pub const SLASH_REGISTRY: &[SlashSpec] = &[
     SlashSpec {
         command: Slash::Help,
         name: "/help",
         aliases: &[],
+        help_entry: "/help",
         summary: "show available slash commands",
         category: "General",
         has_args: false,
+        requires_args: false,
     },
     SlashSpec {
         command: Slash::Clear,
         name: "/clear",
         aliases: &[],
+        help_entry: "/clear",
         summary: "start a fresh conversation while keeping managed processes",
         category: "General",
         has_args: false,
+        requires_args: false,
     },
     SlashSpec {
         command: Slash::New,
         name: "/new",
         aliases: &[],
+        help_entry: "/new",
         summary: "start a fresh session",
         category: "Session",
         has_args: false,
+        requires_args: false,
     },
     SlashSpec {
         command: Slash::Reset,
         name: "/reset",
         aliases: &[],
+        help_entry: "/reset",
         summary: "reset the current session context",
         category: "Session",
         has_args: false,
+        requires_args: false,
     },
     SlashSpec {
         command: Slash::Resume,
         name: "/resume",
         aliases: &[],
+        help_entry: "/resume",
         summary: "resume a saved session",
         category: "Session",
         has_args: false,
+        requires_args: false,
     },
     SlashSpec {
         command: Slash::Rename,
         name: "/rename",
         aliases: &[],
-        summary: "rename the current session",
+        help_entry: "/rename [title]",
+        summary: "rename the session, or name it again from recent messages",
         category: "Session",
         has_args: true,
+        requires_args: false,
     },
     SlashSpec {
         command: Slash::Fork,
         name: "/fork",
         aliases: &[],
-        // fx v0.0.16's row (`vercel-labs/fx@481104fd
-        // src/builtins/commands.zig:449`, commit `e4348723`): after `/rename`,
+        help_entry: "/fork",
+        // fx v0.0.21's row (`src/builtins/commands.zig:1064`): after `/rename`,
         // and nothing after the name -- `/fork 2` is not the command
         // (`command_router.zig:253-256`).
-        summary: "fork the session before a prompt",
+        summary: "fork the session as it is, or before a prompt",
         category: "Session",
         has_args: false,
+        requires_args: false,
     },
     SlashSpec {
         command: Slash::Goal,
         name: "/goal",
         aliases: &[],
+        help_entry: "/goal [objective|status|pause|resume|clear]",
         summary: "start, inspect, pause, resume or clear a goal",
         category: "Session",
         has_args: true,
+        requires_args: false,
     },
     SlashSpec {
         command: Slash::Setup,
         name: "/provider",
-        // Upstream's own alias for the same command
-        // (`vercel-labs/fx@c1db9191 src/builtins/commands.zig:472`), and the
-        // name this command had before it was upstream's row.
-        aliases: &["/setup"],
+        aliases: &[],
+        help_entry: "/provider [gateway|llmux]",
         summary: "choose the model provider and how it signs in",
         category: "Account",
         has_args: true,
+        requires_args: false,
     },
     SlashSpec {
         command: Slash::Stats,
         name: "/stats",
         aliases: &[],
-        summary: "show token and turn statistics",
+        help_entry: "/stats",
+        summary: "show terminal rendering counters",
         category: "Account",
         has_args: false,
+        requires_args: false,
     },
     SlashSpec {
         command: Slash::Usage,
@@ -261,19 +275,23 @@ pub const SLASH_REGISTRY: &[SlashSpec] = &[
         // no alias since v0.0.16 dropped `/cost`, which is an unknown command
         // now, and the help entry is the bare name.
         aliases: &[],
+        help_entry: "/usage",
         summary: "show your provider's usage and spend",
         category: "Account",
         has_args: false,
+        requires_args: false,
     },
     SlashSpec {
         command: Slash::Status,
         name: "/status",
         aliases: &[],
+        help_entry: "/status",
         // Upstream's summary since the panel shows the session
         // (`commands.zig:455@481104fd`).
         summary: "show runtime configuration and the session ID",
         category: "General",
         has_args: false,
+        requires_args: false,
     },
     SlashSpec {
         command: Slash::Image,
@@ -281,135 +299,145 @@ pub const SLASH_REGISTRY: &[SlashSpec] = &[
         // Upstream's row (`commands.zig:476`): its alias, its sentence, and
         // the category its tab is.
         aliases: &["/img"],
+        help_entry: "/image <path> (/img)",
         summary: "attach an image by path",
         category: "Media",
         has_args: true,
+        requires_args: true,
     },
     SlashSpec {
         command: Slash::Images,
         name: "/images",
         aliases: &[],
+        help_entry: "/images [clear]",
         summary: "manage pending image attachments",
         category: "Media",
         has_args: true,
+        requires_args: false,
     },
     SlashSpec {
         command: Slash::Model,
         name: "/model",
         aliases: &[],
+        help_entry: "/model <id-or-query>",
         summary: "choose what model and reasoning effort to use",
         category: "Model",
         has_args: true,
+        requires_args: false,
     },
     SlashSpec {
         command: Slash::Effort,
         name: "/effort",
         aliases: &[],
+        help_entry: "/effort [level]",
         // Upstream's row, after `/model` (`vercel-labs/fx@481104fd
         // src/builtins/commands.zig:459`): bare, the menu of the current
         // model's levels; with a word, that level.
         summary: "choose the reasoning effort for the current model",
         category: "Model",
         has_args: true,
+        requires_args: false,
     },
     SlashSpec {
         command: Slash::Permissions,
         name: "/permissions",
         aliases: &[],
+        help_entry: "/permissions [ask|auto|full-access|reset]",
         summary: "choose what xfx is allowed to do",
         category: "Security",
         has_args: true,
+        requires_args: false,
     },
     SlashSpec {
         command: Slash::Allowlist,
         name: "/allowlist",
         aliases: &[],
+        help_entry: "/allowlist [view [effective|workspace|global]|[workspace|global] add|remove|reset ...]",
         // Upstream's sentence (`commands.zig:480`). URLs included: xfx keeps
         // and lists `url` and `web-fetch-domain` rules as upstream does,
         // although no xfx tool reaches a URL for one to decide.
         summary: "manage trusted commands, tools, and URLs",
         category: "Security",
         has_args: true,
+        requires_args: false,
     },
     SlashSpec {
         command: Slash::Undo,
         name: "/undo",
         aliases: &[],
+        help_entry: "/undo",
         // Upstream's row whole (`commands.zig:481`): a Session command that
         // takes nothing.
         summary: "undo the latest tracked file operation",
         category: "Session",
         has_args: false,
+        requires_args: false,
     },
     SlashSpec {
         command: Slash::Mcp,
         name: "/mcp",
         aliases: &[],
-        // Upstream's row whole (`src/builtins/commands.zig:463@481104fd`):
-        // its words, its place after `/undo`, and the Extensions tab.
+        help_entry: "/mcp [list|show|add|remove|login|logout|approve|reject]",
         summary: "manage MCP servers and their logins",
         category: "Extensions",
         has_args: true,
+        requires_args: false,
     },
     SlashSpec {
         command: Slash::Skills,
         name: "/skills",
         aliases: &[],
+        help_entry: "/skills [list|add|install|show|create|remove|path] [name|path] ($ opens skill search)",
         // Upstream's row (`commands.zig:483`): its sentence, its category, and
         // an argument. The grammar is `crate::skills::command::parse`, whose
         // refusal is upstream's usage line.
         summary: "browse and manage skills",
         category: "Extensions",
         has_args: true,
+        requires_args: false,
     },
     SlashSpec {
         command: Slash::Copy,
         name: "/copy",
         aliases: &[],
-        summary: "copy the last assistant response",
+        help_entry: "/copy [all|target]",
+        summary: "copy the latest reply or a named target from recent replies",
         category: "Session",
         has_args: true,
+        requires_args: false,
     },
     SlashSpec {
         command: Slash::Trace,
         name: "/trace",
         aliases: &[],
-        // Upstream's row whole (`commands.zig:486`): its words, its category,
-        // and no argument.
+        help_entry: "/trace",
+        // Upstream's goes on `as JSONL`: xfx's report is text for a person.
         summary: "copy a private diagnostic trace",
         category: "Product",
         has_args: false,
+        requires_args: false,
     },
     SlashSpec {
         command: Slash::Compact,
         name: "/compact",
         aliases: &[],
+        help_entry: "/compact",
         // Upstream's row whole (`commands.zig:487`).
         summary: "summarize context into a fresh window",
         category: "Session",
         has_args: false,
+        requires_args: false,
     },
     SlashSpec {
         command: Slash::Settings,
         name: "/settings",
         aliases: &[],
+        help_entry: "/settings",
         // Completion still leaves a space. The TUI accepts no payload.
         summary: "browse and update settings",
         category: "Appearance",
         has_args: true,
-    },
-    SlashSpec {
-        command: Slash::Alias,
-        name: "/alias",
-        aliases: &[],
-        // Upstream's row whole (`commands.zig:489`): its words, its place
-        // between `/settings` and `/credits`, and the Extensions tab. It takes
-        // the rest of the line there (`/alias [name] [command]` is its help
-        // entry) and the answer is the same sentence whatever that is
-        // (`commandHandleAlias`, `app_commands.zig:2043-2050`).
-        summary: "show alias availability",
-        category: "Extensions",
-        has_args: true,
+        requires_args: false,
     },
     SlashSpec {
         command: Slash::Credits,
@@ -417,78 +445,103 @@ pub const SLASH_REGISTRY: &[SlashSpec] = &[
         // Upstream's own alias for the same command
         // (`vercel-labs/fx@c1db9191 src/builtins/commands.zig:490`).
         aliases: &["/balance"],
+        help_entry: "/credits (/balance)",
         summary: "show gateway credits balance",
         category: "Account",
         has_args: false,
+        requires_args: false,
     },
     SlashSpec {
         command: Slash::Paste,
         name: "/paste",
         aliases: &[],
+        help_entry: "/paste",
         // Upstream's sentence (`commands.zig:491`); it takes nothing.
         summary: "attach an image from the clipboard when supported",
         category: "Media",
         has_args: false,
+        requires_args: false,
     },
     SlashSpec {
         command: Slash::Fast,
         name: "/fast",
         aliases: &[],
-        // Upstream's words and place (`commands.zig:492`): a toggle that takes
-        // nothing, so `/fast on` is no command at all.
+        help_entry: "/fast [on|off]",
         summary: "toggle Fast mode when supported",
         category: "Model",
-        has_args: false,
+        has_args: true,
+        requires_args: false,
     },
     SlashSpec {
         command: Slash::Ultrafast,
         name: "/ultrafast",
         aliases: &[],
+        help_entry: "/ultrafast [on|off|status]",
         // Upstream's words (`commands.zig:493`); the grammar is
         // `/ultrafast [on|off|status]`, which its refusal prints.
         summary: "request Ultrafast mode when supported",
         category: "Model",
         has_args: true,
+        requires_args: false,
     },
     SlashSpec {
         command: Slash::Statusline,
         name: "/statusline",
         aliases: &[],
+        help_entry: "/statusline [context|session|workspace]",
         // Upstream's words (`commands.zig:494`); the grammar is
         // `STATUSLINE_USAGE`, which the refusal prints.
         summary: "toggle status line segments",
         category: "Appearance",
         has_args: true,
+        requires_args: false,
     },
     SlashSpec {
         command: Slash::Sound,
         name: "/sound",
         aliases: &[],
+        help_entry: "/sound [on|off]",
         // Upstream's sentence (`commands.zig:495`). The bell is the one sound
         // xfx makes, and it is a sound: what the terminal does with it -- a
         // beep, a flash, a mark on a multiplexer's tab -- is the terminal's.
         summary: "toggle sounds and terminal bells",
         category: "Appearance",
         has_args: true,
+        requires_args: false,
+    },
+    SlashSpec {
+        command: Slash::Theme,
+        name: "/theme",
+        aliases: &[],
+        help_entry: "/theme [name]",
+        summary: "choose the color theme",
+        category: "Appearance",
+        has_args: true,
+        // Bare, it names the theme in use; from the list, it opens its own.
+        requires_args: true,
     },
     SlashSpec {
         command: Slash::Workspace,
         name: "/workspace",
         aliases: &[],
+        help_entry: "/workspace [list|add PATH|remove PATH|clear]",
         // Upstream's row whole (`commands.zig:496`); the grammar is
         // `crate::workspace::access::parse`, whose refusal is upstream's
         // usage line.
         summary: "manage additional workspace directories",
         category: "Workspace",
         has_args: true,
+        requires_args: false,
     },
     SlashSpec {
         command: Slash::Version,
         name: "/version",
         aliases: &[],
+        help_entry: "/version",
         summary: "show the xfx version",
         category: "General",
         has_args: false,
+        requires_args: false,
     },
     SlashSpec {
         command: Slash::Quit,
@@ -497,9 +550,11 @@ pub const SLASH_REGISTRY: &[SlashSpec] = &[
         // (`vercel-labs/fx@c1db9191 src/builtins/commands.zig:499`), and the
         // only one xfx answers.
         aliases: &["/exit"],
+        help_entry: "/quit",
         summary: "exit the interactive shell",
         category: "General",
         has_args: false,
+        requires_args: false,
     },
 ];
 
@@ -618,6 +673,10 @@ pub const STATS_ON_THE_LINE_SHELL: &str = "xfx: /stats counts the frames the ful
 pub const COMPACT_ON_THE_LINE_SHELL: &str = "xfx: /compact runs in the full-screen shell, which \
      shows its progress; without XFX_TUI=0, xfx opens the full-screen one";
 
+/// What `/theme` says on this surface, which draws in no colours of its own.
+pub const THEME_ON_THE_LINE_SHELL: &str = "xfx: /theme colors the full-screen shell, which \
+     shows each one as you choose; without XFX_TUI=0, xfx opens the full-screen one";
+
 /// What `/usage` says on this surface.
 ///
 /// Upstream's `/usage` is a dashboard in place of its footer
@@ -643,16 +702,15 @@ pub const RESUME_ON_THE_LINE_SHELL: &str = "xfx: /resume picks a saved session i
 /// What `/fork` says on this surface.
 ///
 /// Upstream's `/fork` is a menu of the session's prompts in its footer, and
-/// what it forks to is a session it switches to with the chosen prompt back in
-/// its composer (`openForkMenu`, `forkBeforeSelectedPrompt`,
-/// `vercel-labs/fx@481104fd src/core/app/app_session_runtime.zig:2072-2127`).
-/// This shell has no footer for the menu and no draft to put a prompt back
-/// into: it reads a finished line at a time. It says where the menu is, as
+/// what it forks to is a session it switches to, with the chosen prompt back in
+/// its composer (`openForkMenu`, `forkAtSelection`, `app_session_runtime.zig`
+/// v0.0.21). This shell has no footer for the menu and no draft to put a prompt
+/// back into: it reads a finished line at a time. It says where the menu is, as
 /// `/resume` says where its picker is, rather than forking at a point the user
 /// did not pick; it writes nothing.
-pub const FORK_ON_THE_LINE_SHELL: &str = "xfx: /fork picks the prompt to fork the session \
-     before in the full-screen shell, and this line-oriented shell has no menu; without \
-     XFX_TUI=0, xfx opens the full-screen one";
+pub const FORK_ON_THE_LINE_SHELL: &str = "xfx: /fork picks where to fork the session in the \
+     full-screen shell, and this line-oriented shell has no menu; without XFX_TUI=0, xfx opens \
+     the full-screen one";
 
 /// What `/fast` and `/ultrafast` say on this surface.
 ///
@@ -692,10 +750,31 @@ pub const IMAGES_ON_THE_LINE_SHELL: &str = "xfx: /image, /images and /paste atta
 /// words both shells use.
 pub(crate) fn title_refusal(problem: TitleError) -> &'static str {
     match problem {
-        TitleError::Empty => "usage: /rename <title>",
-        TitleError::TooLong => "title is too long",
+        TitleError::Empty => "usage: /rename [title]",
+        TitleError::TooLong => "title is too long (at most 240 bytes)",
+        TitleError::Multiline => "title must be one line",
         TitleError::NotPrintable => "title must be printable text",
     }
+}
+
+/// What `/rename` with no title says on this surface. In the full-screen shell
+/// a model answers it while the person goes on; this one reads a line at a
+/// time and has nowhere to say so later.
+pub const RENAME_ON_THE_LINE_SHELL: &str = "xfx: /rename with no title names the session from its \
+     recent messages in the full-screen shell, and this line-oriented shell takes the title: \
+     /rename <title>";
+
+/// The title a person typed after `/rename`, without one pair of quotes around
+/// the whole of it (`validateTitle`, `session_display_metadata.zig` v0.0.21).
+/// Not in [`validate_title`], which a saved title is read back by: one that an
+/// earlier build wrote may have them.
+pub(crate) fn typed_title(raw: &str) -> Result<&str, TitleError> {
+    let raw = raw.trim_matches([' ', '\t', '\r', '\n']);
+    let unquoted = ['"', '\''].into_iter().find_map(|quote| {
+        let inner = raw.strip_prefix(quote)?.strip_suffix(quote)?;
+        (!inner.contains(quote)).then_some(inner)
+    });
+    validate_title(unquoted.unwrap_or(raw))
 }
 
 /// Gives `conversation`'s session the title `title`, already validated
@@ -740,15 +819,11 @@ pub const MCP_ON_THE_LINE_SHELL: &str = "xfx: /mcp manages MCP servers in the fu
      shell, which starts and connects them; this line-oriented shell runs none. Without \
      XFX_TUI=0, xfx opens the full-screen one";
 
-/// What `/alias` is filed under, on both surfaces: upstream's topic, which is
-/// the plural (`commandHandleAlias`, `app_commands.zig:2046`).
-pub const ALIAS_TOPIC: &str = "aliases";
-
-/// What `/alias` says, bare or with anything after it: upstream's sentence,
-/// a neutral notice (`app_commands.zig:2047-2048`). Upstream answers every form
-/// of `/alias [name] [command]` with it and keeps nothing, and so does xfx --
-/// there is no alias table on either side for a name to go into.
-pub const ALIASES_NOT_CONFIGURABLE: &str = "Aliases are not yet configurable.";
+/// What a name xfx no longer has says instead, naming the one to use
+/// (`removedSlashNotice`, `command_router.zig:249-253@v0.0.21`).
+pub fn retired_command(token: &str) -> Option<&'static str> {
+    (token == "/setup").then_some("/setup was removed; use /provider")
+}
 
 /// What every `/statusline` notice is filed under, on both surfaces.
 pub const STATUSLINE_TOPIC: &str = "statusline";
@@ -759,7 +834,7 @@ pub const STATUSLINE_USAGE: &str = "usage: /statusline [context|session|workspac
 
 /// What a `/statusline` write that landed says (`reportUserSettingsCommit`,
 /// `session_commands.zig:27-84`): the profile is the one scope xfx writes.
-pub const STATUSLINE_SAVED: &str = "saved to user settings (scope=user)";
+pub const STATUSLINE_SAVED: &str = "saved to global settings (scope=global)";
 
 /// What `/statusline` says an item is now: `context: on`
 /// (`applyStatuslineItem`, `app_commands.zig:3915-3923`).
@@ -791,7 +866,7 @@ pub fn save_statusline(
 /// `session_commands.zig:110-133`, whose `runtime_changed` is always true
 /// here -- every `/statusline` change is a flip).
 pub fn statusline_not_saved(reason: &str) -> String {
-    format!("active for this process but not saved to user settings ({reason})")
+    format!("active for this process but not saved to global settings ({reason})")
 }
 
 /// Why xfx will not open a shell here.
@@ -857,10 +932,9 @@ pub enum Slash {
     /// of its own rather than an argument of `/model`: `/model` chooses among
     /// what the *current* provider offers, and this chooses the provider.
     ///
-    /// `/provider`, with `/setup` as its alias. The variant keeps the name the
-    /// command had when `/setup` was canonical: it names what the command does
-    /// (`provider::setup`), and every surface reaches it by parsing the
-    /// registry rather than by spelling it.
+    /// `/provider`. The variant keeps the name the command had when `/setup`
+    /// was canonical ([`retired_command`]): it names what the command does
+    /// (`provider::setup`).
     Setup,
     /// What the session may do without asking, and the way to change it:
     /// `ask`, `auto`, `full-access` or `reset`
@@ -907,6 +981,8 @@ pub enum Slash {
     /// Upstream's sound switch, which here is the terminal bell
     /// ([`crate::sound`]).
     Sound,
+    /// `/theme [name]`: the colours the full-screen interface draws in.
+    Theme,
     /// What the terminal writer has done this session: upstream's five render
     /// counters.
     Stats,
@@ -927,10 +1003,6 @@ pub enum Slash {
     /// that changes each in place: the TUI's settings menu
     /// (`commandHandleSettings`, `app_commands.zig:2022-2041`).
     Settings,
-    /// Upstream's `/alias [name] [command]`, which says aliases cannot be
-    /// configured yet and keeps nothing (`commandHandleAlias`,
-    /// `app_commands.zig:2043-2050`).
-    Alias,
     /// The directories a session may work in besides the workspace, saved in
     /// the profile: a picker in the TUI, `list`, `add`, `remove` and `clear`
     /// on either surface ([`crate::workspace::access`]).
@@ -1025,7 +1097,12 @@ pub fn classify(line: &str) -> Submitted {
 /// [`SLASH_COMMANDS`] -- and a second declaration is a second thing that can
 /// drift. `/setup` made it wrong the moment it was added, in the one sentence
 /// whose whole job is to be exactly true about what the shell has.
+///
+/// A retired name says what to use instead ([`retired_command`]).
 pub fn unknown_command_message(token: &str) -> String {
+    if let Some(said) = retired_command(token) {
+        return format!("xfx: {said}");
+    }
     format!(
         "xfx: `{}` is not an xfx command; /help lists its {} commands",
         safe_one_line(token, MAX_QUOTED_COMMAND_BYTES),
@@ -1124,7 +1201,7 @@ impl Interrupts {
             // Asked twice: the first request is still being honored somewhere
             // and the user has decided not to wait for it.
             Activity::Running { cancelled: true } => {
-                crate::permission::decision_line::leave_paste_marks();
+                crate::permission::decision_line::leave_paste_marks_for_good();
                 std::process::exit(INTERRUPTED_EXIT_CODE)
             }
             Activity::Idle { consecutive } if consecutive >= 1 => {
@@ -1514,7 +1591,7 @@ pub async fn run(
         )?;
     }
 
-    // Owned from here down, because `/setup` replaces it. Everything below
+    // Owned from here down, because `/provider` replaces it. Everything below
     // reads the configuration through this binding, so a provider switch is one
     // assignment rather than a set of fields kept in step by hand -- and the
     // value it is assigned comes from re-reading the file that was just
@@ -1535,7 +1612,7 @@ pub async fn run(
     let mut model = selector.model().to_string();
     let mut conversation: Option<Conversation> = None;
     // Where `/sound` stands. Read once and then moved only by `/sound`: a
-    // `/setup` re-reads the configuration, and a provider switch is not a
+    // `/provider` re-reads the configuration, and a provider switch is not a
     // reason for the sound to change under the user.
     let mut sound = config.notifications;
     // Built on first use: a shell must open on a machine with no credential --
@@ -1668,7 +1745,7 @@ pub async fn run(
                     // Upstream's `credits` report, `[credits] key=value` per
                     // field (`renderText`, `output_contracts.zig:1483-1511`),
                     // asked of the provider the configuration names now: a
-                    // `/setup` since launch is the provider whose account this
+                    // `/provider` since launch is the provider whose account this
                     // is. A refusal goes where this shell's refusals go.
                     Slash::Credits => {
                         let answer = crate::credits::fetch(&config).await;
@@ -1699,21 +1776,15 @@ pub async fn run(
                     Slash::Mcp => {
                         writeln!(io::stderr(), "{MCP_ON_THE_LINE_SHELL}")?;
                     }
-                    // Upstream's sentence under its topic, in this shell's
-                    // `[shell] <topic>:` shape; whatever follows the name is
-                    // dropped, as upstream drops it.
-                    Slash::Alias => {
-                        writeln!(
-                            io::stdout(),
-                            "[shell] {ALIAS_TOPIC}: {ALIASES_NOT_CONFIGURABLE}"
-                        )?;
-                    }
                     // The session is opened for it when no prompt has opened
                     // one yet, as upstream's exists from launch: a title is
                     // something to keep, and a session renamed before anything
                     // was asked in it is kept (`discardableOnClose`,
                     // `app_session_runtime.zig:5702-5720`).
-                    Slash::Rename => match validate_title(&argument) {
+                    Slash::Rename => match typed_title(&argument) {
+                        Err(TitleError::Empty) => {
+                            writeln!(io::stderr(), "{RENAME_ON_THE_LINE_SHELL}")?;
+                        }
                         Err(problem) => {
                             writeln!(io::stderr(), "xfx: {}", title_refusal(problem))?;
                         }
@@ -1821,6 +1892,9 @@ pub async fn run(
                     Slash::Sound => {
                         sound =
                             apply_sound(&argument, sound, config.user_settings_path.as_deref())?;
+                    }
+                    Slash::Theme => {
+                        writeln!(io::stderr(), "{THEME_ON_THE_LINE_SHELL}")?;
                     }
                     Slash::Skills => skills_on_the_line(
                         &argument,
@@ -2130,7 +2204,7 @@ fn print_catalog(catalog: &crate::provider::model::CatalogState) -> io::Result<(
     Ok(())
 }
 
-/// What `/setup` says when it was not given a provider it can set up.
+/// What `/provider` says when it was not given a provider it can set up.
 ///
 /// Derived from [`ProviderId::ALL`] rather than spelled, for the reason
 /// [`unknown_command_message`] derives its count: a provider added to the build
@@ -2139,12 +2213,12 @@ fn print_catalog(catalog: &crate::provider::model::CatalogState) -> io::Result<(
 pub fn setup_usage() -> String {
     let names: Vec<&str> = ProviderId::ALL.iter().map(|id| id.label()).collect();
     format!(
-        "xfx: /setup takes a provider to set up -- {}",
+        "xfx: /provider takes a provider to set up -- {}",
         names.join(" or ")
     )
 }
 
-/// Applies `/setup <provider>`, returning the model in force afterwards.
+/// Applies `/provider <provider>`, returning the model in force afterwards.
 ///
 /// The command's whole shape is that the **file** decides, not this function:
 /// the transaction writes `~/.xfx/settings.json` through the same
@@ -2872,7 +2946,7 @@ pub const SOUND_ON_THE_LINE_SHELL: &str =
 /// `/sound` on this shell: the switch moved, saved, and said.
 ///
 /// Saved inline, because everything this loop does is inline -- it waits on
-/// `/setup`'s socket the same way -- and in upstream's order: a save that
+/// `/provider`'s socket the same way -- and in upstream's order: a save that
 /// failed is said first, on the diagnostic stream, and the level after it.
 fn apply_sound(
     argument: &str,
@@ -2974,10 +3048,10 @@ mod tests {
         // `/paste`, twenty-five since `/allowlist`, twenty-six since
         // `/workspace`, twenty-seven since `/compact`, and twenty-nine since
         // `/fast` and `/ultrafast`, thirty since `/mcp`, thirty-one since
-        // `/skills`, thirty-two since `/alias`, thirty-three since `/fork`,
-        // and thirty-four since `/effort` (fx 0.0.16); `/provider` took
-        // `/setup`'s place rather than adding one, and `/models` stays
-        // deferred. The 35th command is the xfx goal extension.
+        // `/skills`, thirty-three since `/fork` and `/effort` (fx 0.0.16), less
+        // `/alias`, which fx 0.0.20 took out, and with `/theme` (fx 0.0.21);
+        // `/provider` took `/setup`'s place rather than adding one, and
+        // `/models` stays deferred. The last is the xfx goal extension.
         assert_eq!(SLASH_COMMANDS.len(), 35);
         let mut sorted = SLASH_COMMANDS.to_vec();
         sorted.sort_unstable();
@@ -3213,6 +3287,115 @@ mod tests {
     }
 
     #[test]
+    fn the_commands_fx_has_too_stand_in_its_order_with_its_words_and_categories() {
+        // fx v0.0.21's rows (`slash_specs_src`,
+        // `src/builtins/commands.zig:1053-1112@v0.0.21`) for the commands xfx
+        // has, `fx` read as `xfx`. What `docs/parity.md` says is xfx's own:
+        // `/goal`, and `/trace`, whose words end `as JSONL` there.
+        let fx = [
+            ("/help", "show available slash commands", "General"),
+            (
+                "/clear",
+                "start a fresh conversation while keeping managed processes",
+                "General",
+            ),
+            ("/new", "start a fresh session", "Session"),
+            ("/reset", "reset the current session context", "Session"),
+            ("/resume", "resume a saved session", "Session"),
+            (
+                "/rename",
+                "rename the session, or name it again from recent messages",
+                "Session",
+            ),
+            (
+                "/fork",
+                "fork the session as it is, or before a prompt",
+                "Session",
+            ),
+            (
+                "/provider",
+                "choose the model provider and how it signs in",
+                "Account",
+            ),
+            ("/stats", "show terminal rendering counters", "Account"),
+            ("/usage", "show your provider's usage and spend", "Account"),
+            (
+                "/status",
+                "show runtime configuration and the session ID",
+                "General",
+            ),
+            ("/image", "attach an image by path", "Media"),
+            ("/images", "manage pending image attachments", "Media"),
+            (
+                "/model",
+                "choose what model and reasoning effort to use",
+                "Model",
+            ),
+            (
+                "/effort",
+                "choose the reasoning effort for the current model",
+                "Model",
+            ),
+            (
+                "/permissions",
+                "choose what xfx is allowed to do",
+                "Security",
+            ),
+            (
+                "/allowlist",
+                "manage trusted commands, tools, and URLs",
+                "Security",
+            ),
+            ("/undo", "undo the latest tracked file operation", "Session"),
+            ("/mcp", "manage MCP servers and their logins", "Extensions"),
+            ("/skills", "browse and manage skills", "Extensions"),
+            (
+                "/copy",
+                "copy the latest reply or a named target from recent replies",
+                "Session",
+            ),
+            ("/trace", "copy a private diagnostic trace", "Product"),
+            (
+                "/compact",
+                "summarize context into a fresh window",
+                "Session",
+            ),
+            ("/settings", "browse and update settings", "Appearance"),
+            ("/credits", "show gateway credits balance", "Account"),
+            (
+                "/paste",
+                "attach an image from the clipboard when supported",
+                "Media",
+            ),
+            ("/fast", "toggle Fast mode when supported", "Model"),
+            (
+                "/ultrafast",
+                "request Ultrafast mode when supported",
+                "Model",
+            ),
+            ("/statusline", "toggle status line segments", "Appearance"),
+            ("/sound", "toggle sounds and terminal bells", "Appearance"),
+            ("/theme", "choose the color theme", "Appearance"),
+            (
+                "/workspace",
+                "manage additional workspace directories",
+                "Workspace",
+            ),
+            ("/version", "show the xfx version", "General"),
+            ("/quit", "exit the interactive shell", "General"),
+        ];
+        let shared: Vec<_> = SLASH_REGISTRY
+            .iter()
+            .filter(|spec| spec.command != Slash::Goal)
+            .map(|spec| (spec.name, spec.summary, spec.category))
+            .collect();
+        for (ours, theirs) in shared.iter().zip(&fx) {
+            assert_eq!(ours, theirs);
+        }
+        assert_eq!(shared.len(), fx.len());
+    }
+
+    #[test]
     fn every_canonical_name_has_exactly_one_spec() {
         for name in SLASH_COMMANDS {
             let command = Slash::parse(name).expect("a canonical name parses");
@@ -3254,89 +3437,82 @@ mod tests {
 
     #[test]
     fn only_a_command_that_takes_one_is_declared_to_have_an_argument() {
-        // The five that mean something by the rest of the line: `/model <id>`
-        // picks among what a provider offers, `/provider <provider>` (or
-        // `/setup <provider>`) picks the provider -- upstream's row has args
-        // too, which is what puts the space after it when it is completed
-        // (`commands.zig:472`) -- `/permissions <mode|reset>` picks the
-        // authority, `/allowlist [view|add|remove|reset ...]` reads or edits
-        // the persistent allow rules, `/statusline <item>` flips a footer
-        // segment, `/sound [on|off]` sets the switch a bare `/sound` toggles,
-        // `/rename <title>` names the session, `/image <path>` attaches a
-        // file, `/images [clear]` lists or drops what is attached,
-        // `/workspace [list|add PATH|remove PATH|clear]` keeps the added
-        // directories, and `/ultrafast [on|off|status]` asks for Ultra mode.
-        // `/settings` is declared to take one as upstream's row is
-        // (`commands.zig:488`), so completing it leaves the caret past a
-        // space; every argument it is given is its usage line, since
-        // upstream's only form names a setting xfx does not have. `/alias` is
-        // declared to take one as upstream's row is (`commands.zig:489`), and
-        // answers every form with the same sentence. `/effort [level]` takes
-        // a level or opens the menu bare (`vercel-labs/fx@481104fd
-        // commands.zig:459`), and `/copy [target]` a block of the newest
-        // replies. Every other name is the whole command -- `/fast`
-        // among them, a toggle (`commands.zig:492`).
+        // The help entry says the forms, so it and the flag agree. `/settings`
+        // alone is declared to take one its entry does not name, as upstream's
+        // row is (`commands.zig:1083@v0.0.21`): completing it leaves the caret
+        // past a space, and every argument is its usage line.
         for spec in SLASH_REGISTRY {
-            let takes_one = matches!(
-                spec.name,
-                "/model"
-                    | "/effort"
-                    | "/provider"
-                    | "/permissions"
-                    | "/allowlist"
-                    | "/statusline"
-                    | "/sound"
-                    | "/rename"
-                    | "/goal"
-                    | "/ultrafast"
-                    | "/image"
-                    | "/images"
-                    | "/settings"
-                    | "/workspace"
-                    | "/mcp"
-                    | "/skills"
-                    | "/copy"
-                    | "/alias"
-            );
+            let forms = spec.help_entry.strip_prefix(spec.name);
+            let forms = forms.expect("an entry begins with its command's name");
+            // An alias in brackets is another name, not an argument.
+            let takes_one = spec.name == "/settings"
+                || forms.split_whitespace().any(|word| !word.starts_with("(/"));
             assert_eq!(spec.has_args, takes_one, "{}", spec.name);
         }
     }
 
     #[test]
-    fn provider_is_canonical_and_setup_is_its_alias() {
-        // Upstream's row (`commands.zig:472`): `/provider`, with `/setup` as
-        // the alias. `/setup` was canonical here before; it is still answered,
-        // by the same command, and the count of canonical names did not move.
-        assert!(SLASH_COMMANDS.contains(&"/provider"), "{SLASH_COMMANDS:?}");
-        assert!(!SLASH_COMMANDS.contains(&"/setup"), "{SLASH_COMMANDS:?}");
+    fn setup_is_retired_for_provider_and_alias_is_gone() {
+        // `removedSlashNotice` (`command_router.zig:249-253@v0.0.21`), and
+        // `/alias`, which fx v0.0.20 took out.
         assert_eq!(Slash::parse("/provider"), Some(Slash::Setup));
-        assert_eq!(Slash::parse("/setup"), Some(Slash::Setup));
-        assert_eq!(Slash::Setup.name(), "/provider");
-        let spec = slash_spec(Slash::Setup);
+        for gone in ["/setup", "/alias"] {
+            assert!(!SLASH_COMMANDS.contains(&gone), "{gone}");
+            assert_eq!(Slash::parse(gone), None, "{gone}");
+            assert!(!help_text().contains(gone), "{}", help_text());
+        }
+        let provider = slash_spec(Slash::Setup);
         assert_eq!(
-            (spec.aliases, spec.summary, spec.category, spec.has_args),
-            (
-                &["/setup"][..],
-                "choose the model provider and how it signs in",
-                "Account",
-                true
-            )
+            (provider.name, provider.aliases, provider.category),
+            ("/provider", &[][..], "Account")
         );
         assert_eq!(
-            classify("/setup llmux"),
-            Submitted::Command {
-                command: Slash::Setup,
-                argument: "llmux".to_string()
-            }
+            unknown_command_message("/setup"),
+            "xfx: /setup was removed; use /provider"
         );
-        // `/help` says the alias on the command's own line.
+        assert_eq!(retired_command("/alias"), None);
+        assert_eq!(retired_command("/setupx"), None);
+    }
+
+    #[test]
+    fn every_help_entry_names_only_forms_its_command_answers() {
+        // Each word an entry offers for the first argument, asked of what
+        // reads that command: a form a search finds and the command refuses is
+        // a promise nobody keeps.
+        let words = |command: Slash| -> Vec<String> {
+            let entry = slash_spec(command).help_entry;
+            let (_, forms) = entry.split_once('[').expect("forms");
+            let forms = forms.split_once(']').expect("closed").0;
+            forms
+                .split('|')
+                .map(|form| form.split_whitespace().next().unwrap().to_string())
+                .collect()
+        };
+        for word in words(Slash::Sound) {
+            assert!(crate::sound::Request::parse(&word).is_some(), "{word}");
+        }
+        for word in words(Slash::Statusline) {
+            assert!(StatusLineItem::parse(&word).is_some(), "{word}");
+        }
+        for word in words(Slash::Setup) {
+            assert!(ProviderId::parse(&word).is_some(), "{word}");
+        }
+        for word in words(Slash::Workspace) {
+            let line = match word.as_str() {
+                "add" | "remove" => format!("{word} /tmp"),
+                _ => word.clone(),
+            };
+            assert!(workspace_access::parse(&line).is_ok(), "{word}");
+        }
+        for word in words(Slash::Permissions) {
+            use crate::permission::slash::Request;
+            assert_ne!(Request::parse(&word), Request::Usage, "{word}");
+        }
+        let skills = slash_spec(Slash::Skills);
         assert!(
-            help_text()
-                .lines()
-                .any(|line| line.trim_start().starts_with("/provider")
-                    && line.ends_with("(also /setup)")),
-            "{}",
-            help_text()
+            skills.help_entry.contains("[name|path]"),
+            "xfx installs a skill from no address: {}",
+            skills.help_entry
         );
     }
 
@@ -3348,7 +3524,12 @@ mod tests {
         let stats = slash_spec(Slash::Stats);
         assert_eq!(
             (stats.name, stats.summary, stats.category, stats.has_args),
-            ("/stats", "show token and turn statistics", "Account", false)
+            (
+                "/stats",
+                "show terminal rendering counters",
+                "Account",
+                false
+            )
         );
         let status = slash_spec(Slash::Status);
         assert_eq!(
@@ -3531,59 +3712,6 @@ mod tests {
     }
 
     #[test]
-    fn alias_is_upstreams_extensions_row_and_takes_the_rest_of_the_line() {
-        // `commands.zig:489`: the sentence the menu shows, the Extensions tab,
-        // no alias of its own, and `has_args` with `accepts_payload` -- so a
-        // name and a command after it are the command's argument rather than
-        // an unknown command.
-        let alias = slash_spec(Slash::Alias);
-        assert_eq!(
-            (
-                alias.name,
-                alias.aliases,
-                alias.summary,
-                alias.category,
-                alias.has_args
-            ),
-            (
-                "/alias",
-                &[][..],
-                "show alias availability",
-                "Extensions",
-                true
-            )
-        );
-        for (line, argument) in [
-            ("/alias", ""),
-            ("/alias build", "build"),
-            ("/alias build zig build", "build zig build"),
-        ] {
-            assert_eq!(
-                classify(line),
-                Submitted::Command {
-                    command: Slash::Alias,
-                    argument: argument.to_string()
-                },
-                "{line:?}"
-            );
-        }
-        // Upstream's order: `/settings`, `/alias`, `/credits`
-        // (`commands.zig:488-490`).
-        let at = |name: &str| SLASH_COMMANDS.iter().position(|n| *n == name).expect(name);
-        assert!(at("/settings") + 1 == at("/alias") && at("/alias") + 1 == at("/credits"));
-        // Upstream's sentence under upstream's topic, the same words on both
-        // surfaces (`app_commands.zig:2046-2048`).
-        assert_eq!(ALIAS_TOPIC, "aliases");
-        assert_eq!(
-            ALIASES_NOT_CONFIGURABLE,
-            "Aliases are not yet configurable."
-        );
-        assert!(help_text()
-            .lines()
-            .any(|line| line == "  /alias    show alias availability"));
-    }
-
-    #[test]
     fn usage_on_the_line_shell_points_at_the_dashboard() {
         assert!(USAGE_ON_THE_LINE_SHELL.starts_with("xfx: /usage"));
         assert!(USAGE_ON_THE_LINE_SHELL.contains("XFX_TUI=0"));
@@ -3644,9 +3772,7 @@ mod tests {
     fn the_standalone_catalog_command_is_still_deferred() {
         // `/models` is an upstream command xfx does not answer: the catalog
         // browser is reached by a bare `/model`, so advertising it would be
-        // advertising a surface that is not there. (`/provider` used to be
-        // listed here; it is answered now, as upstream's row with `/setup` as
-        // its alias -- `provider_is_canonical_and_setup_is_its_alias`.)
+        // advertising a surface that is not there.
         let absent = "/models";
         assert!(!SLASH_COMMANDS.contains(&absent), "{absent} is canonical");
         assert_eq!(Slash::parse(absent), None, "{absent} parses");
@@ -3795,7 +3921,7 @@ mod tests {
         let (out, err) = statusline_said("workspace", &mut config);
         assert_eq!(
             out,
-            "[shell] statusline: saved to user settings (scope=user)\n\
+            "[shell] statusline: saved to global settings (scope=global)\n\
              [shell] statusline: workspace: on\n"
         );
         assert_eq!(err, "");
@@ -3846,7 +3972,7 @@ mod tests {
         assert_eq!(out, "[shell] statusline: context: on\n");
         assert_eq!(
             err,
-            "xfx: statusline: active for this process but not saved to user settings \
+            "xfx: statusline: active for this process but not saved to global settings \
              (no home directory is set)\n"
         );
         assert!(config.statusline.context);
@@ -4007,7 +4133,10 @@ mod tests {
         let config = config_under(root.path());
         let rules = LiveRules::default();
         let (out, err) = allowlist_said("add command \"git *\"", &config, &rules);
-        assert_eq!(out, "[allowlist] added command: \"git *\" (scope=local)\n");
+        assert_eq!(
+            out,
+            "[allowlist] added command: \"git *\" (scope=workspace)\n"
+        );
         assert_eq!(err, "");
         assert_eq!(
             rules.current().rules(),
@@ -4016,7 +4145,7 @@ mod tests {
         let (out, _) = allowlist_said("view local", &config, &rules);
         assert_eq!(
             out,
-            "[allowlist] local persistent allow rules:\n  commands:\n    git *\n"
+            "[allowlist] workspace persistent allow rules:\n  commands:\n    git *\n"
         );
         let (out, err) = allowlist_said("reset", &config, &rules);
         assert_eq!(out, "");

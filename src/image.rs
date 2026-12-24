@@ -106,14 +106,11 @@ pub const CAPABILITY_UNKNOWN: &str = "Unable to verify image support for this mo
 /// What a turn carrying an image is refused with when the catalog lists the
 /// model without `vision` and `file-input`.
 ///
-/// Upstream's words for the same refusal when its second route -- a forced
-/// `vision` tool call answered by another model -- is not available
-/// (`error.SubscriptionNativeImageUnavailable`,
-/// `src/core/agent/runtime/orchestrator.zig:7152-7155`, formatted by
-/// `formatErrorBody`, `app_process_runtime.zig:114-126`). xfx does not have that
-/// route (`.prd/tui-phase4/ssot.md` §Tensions), so this is what such a model is
-/// always told here.
-pub const NOT_NATIVE: &str = "request failed: SubscriptionNativeImageUnavailable";
+/// Upstream forces a `vision` tool call there, which another model answers.
+/// xfx does not send a picture to a model nobody chose (`.prd/tui-phase4/ssot.md`
+/// §Tensions), so it says what to do, in the shape of [`CAPABILITY_UNKNOWN`].
+pub const NOT_NATIVE: &str = "This model takes no images, so the image was not sent. Choose \
+     another model, or remove the image.";
 
 /// One of the four image formats a provider is sent
 /// (`image_data.zig:118-123`, `:136-153`).

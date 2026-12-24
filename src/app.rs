@@ -559,12 +559,14 @@ async fn run_ask(
     // session that does not exist must fail before a token is spent.
     // Upstream's `ask` has no sentence for a session a prompt image's blob is
     // gone from, nor for a request such an image fails: the error goes up and
-    // its name is printed, `fx: <Error>`, or with `--json` is the error
+    // its name is printed, `fx: <Error>`, or with `--json` is the error. xfx
+    // has one for the first, and `--json` keeps the name
     // (`askErrorNotice`, `cli_ask.zig:1189-1197@481104fd`; `:1306-1326`,
     // `:1802-1823`; `tryWriteErrorMessage`, `app_entry_runtime.zig:563-567`).
     let failure = match open_session(config, &request, mode) {
         Ok(opened) => Ok(opened),
-        Err(SessionError::Unreadable { error, .. }) => Err(named(request.json, error)),
+        Err(SessionError::Unreadable { error, .. }) if request.json => Err(error.to_string()),
+        Err(err @ SessionError::Unreadable { .. }) => Err(format!("xfx: {err}")),
         Err(err) => Err(err.to_string()),
     };
     let mut opened = match failure {
@@ -1024,7 +1026,7 @@ fn watch_for_interrupt(cancel: CancelToken) {
         if cancel.is_cancelled() {
             // Asked twice. The first request is still being honored somewhere;
             // the user has decided not to wait for it.
-            crate::permission::decision_line::leave_paste_marks();
+            crate::permission::decision_line::leave_paste_marks_for_good();
             std::process::exit(INTERRUPTED_EXIT_CODE);
         }
         cancel.cancel();
@@ -1139,11 +1141,12 @@ fn read_only_store(config: &RuntimeConfig) -> Option<SessionStore> {
 }
 
 /// Why a store command did nothing: there is no home to find the store in.
-/// Upstream's words, `fx <kind>: HOME is not set`, with this product's name
-/// (`writeLookupFailure`, `src/core/cli/cli_surface.zig:2923-2927@481104fd`).
-const HOME_NOT_SET: &str = "HOME is not set";
+/// Upstream's words with this product's name (`no_home_dir_reason`,
+/// `src/core/shared/io.zig:1381@1790ba8e6`): a relative `HOME` is set, and is
+/// none.
+pub(crate) const HOME_NOT_SET: &str = "HOME is not set to an absolute path";
 
-/// `xfx <kind>: HOME is not set` on stderr, and the rejected exit.
+/// `xfx <kind>: ` and why, on stderr, and the rejected exit.
 fn refuse_without_home(stderr: &mut dyn Write, kind: &str) -> Result<ExitCode, AppError> {
     writeln!(stderr, "xfx {kind}: {HOME_NOT_SET}")?;
     Ok(ExitCode::from(REJECTED_EXIT_CODE))

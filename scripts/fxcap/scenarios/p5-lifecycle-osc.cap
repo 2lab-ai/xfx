@@ -4,7 +4,9 @@
 # question (blocked:question), and the exit restore (clear). Each `wire` is
 # the cumulative byte stream so far.
 env FX_AUTO_UPGRADE=0
-gateway p5-lifecycle-osc-turns.json
+fx: gateway p5-lifecycle-osc-turns.json
+xfx: gateway p5-lifecycle-osc-xfx.json
+xfx: env XFX_PERMISSION_MODE=ask
 fx: seed p5-lifecycle-ask-settings.json
 fx: env FX_PERMISSION_MODE=ask
 wait 4
@@ -27,6 +29,9 @@ key Enter
 wait 3
 wire w04-error
 snap s04-error
+# A prompt the provider refused is in xfx's composer again: it goes, so the
+# next one is typed alone.
+xfx: key C-u
 type run the command
 key Enter
 wait 3

@@ -6,8 +6,9 @@
 //! it went comes back on a channel the UI reads once a turn of its loop.
 //!
 //! One job is out at a time (`draft_saver.zig`, `vercel-labs/fx` v0.0.21). A
-//! text is handed over once it has been still for [`QUIET`]; an empty one at
-//! once, so a crash after a send never brings the sent text back.
+//! text is handed over once it has been still for [`QUIET`]; at once when it is
+//! empty and when a prompt was sent or taken, so a crash brings back no text
+//! that was sent, but for the moment one write takes.
 
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -93,6 +94,8 @@ pub(crate) struct Drafts {
     seen: Option<Look>,
     /// When the text changed, while that change has not been handed over.
     changed: Option<Instant>,
+    /// That change is of what was sent, and waits for no quiet.
+    urgent: bool,
     /// The text is not saved: tried again at its next change, every
     /// [`RETRY`], and at the exit.
     owed: bool,
@@ -114,6 +117,7 @@ impl Drafts {
             offered: None,
             seen: None,
             changed: None,
+            urgent: false,
             owed: false,
             tried: None,
             warned: false,
@@ -142,6 +146,9 @@ impl Drafts {
         let Some(place) = self.place_of(session) else {
             return false;
         };
+        // A prompt that was sent, or that the log has now, is not one being
+        // typed: until the file says so, a crash would lose it or send it twice.
+        self.urgent |= self.seen.is_some_and(|seen| seen.sent != look.sent);
         if self.seen != Some(look) {
             // The composer a session starts with is no change.
             if self.seen.is_some() || !look.empty {
@@ -155,7 +162,11 @@ impl Drafts {
         let still = |since: Option<Instant>, wait| {
             since.is_some_and(|at| now.saturating_duration_since(at) >= wait)
         };
-        let quiet = if look.empty { Duration::ZERO } else { QUIET };
+        let quiet = if look.empty || self.urgent {
+            Duration::ZERO
+        } else {
+            QUIET
+        };
         let due = self.place.as_ref() != Some(&place)
             || still(self.changed, quiet)
             || (self.owed && still(self.tried, RETRY))
@@ -173,6 +184,7 @@ impl Drafts {
             return;
         };
         self.changed = None;
+        self.urgent = false;
         self.owed = false;
         let job = if self.place.as_ref() == Some(&place) {
             Job::Keep(join(self.offered.as_deref().unwrap_or_default(), &text))

@@ -55,17 +55,6 @@ key Enter
 wait 1.5
 snap alias
 fx: expectrow alias ✗ command: Unknown command. Try /help.
-type /shell reload
-wait 0.3
-key Enter
-wait 1.5
-snap shell
-# xfx has no /shell (.prd/09-v1-scope.md, C8), so the line is a prompt there, and
-# the server has no answer to it: the wait to send it again ends here.
-xfx: key Escape
-wait 0.3
-xfx: key Escape
-wait 0.5
 type /rename My title
 wait 0.3
 key Enter
@@ -91,18 +80,17 @@ expect compact-empty No context to compact.
 type /trace
 wait 0.3
 key Enter
-wait 1.5
+# The answer is a note of 4 s: the snap is of the note.
+until shown Trace copied to clipboard.
 snap trace
-type /feedback
+expect trace Trace copied to clipboard.
+until gone Trace copied to clipboard.
+# fx's /settings is two rows taller and moves two rows more off the screen, where
+# they stay: from here on the screen starts empty.
+type /clear
 wait 0.3
 key Enter
-wait 1.5
-snap feedback
-type /logout
-wait 0.3
-key Enter
-wait 1.5
-snap logout
+wait 1
 type /settings
 wait 0.3
 key Enter
@@ -143,16 +131,6 @@ wait 0.5
 key C-u
 wait 0.3
 snap resume-closed
-type /login
-wait 0.3
-key Enter
-wait 1.5
-snap login
-key Escape
-wait 0.5
-key C-u
-wait 0.3
-snap login-closed
 type /provider
 wait 0.3
 key Enter
@@ -178,6 +156,39 @@ wait 0.3
 key Enter
 wait 1.5
 snap clear
+# The commands xfx leaves out (.prd/09-v1-scope.md) come last, so that what they
+# say stands on no other screen.
+type /feedback
+wait 0.3
+key Enter
+wait 1.5
+snap feedback
+type /logout
+wait 0.3
+key Enter
+wait 1.5
+snap logout
+type /login
+wait 0.3
+key Enter
+wait 1.5
+snap login
+key Escape
+wait 0.5
+key C-u
+wait 0.3
+snap login-closed
+type /shell reload
+wait 0.3
+key Enter
+wait 1.5
+snap shell
+# In xfx the line is a prompt, and the server has no answer to it: the wait to
+# send it again ends here.
+xfx: key Escape
+wait 0.3
+xfx: key Escape
+wait 0.5
 keep
 type /quit
 key Enter
