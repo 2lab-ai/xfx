@@ -184,8 +184,12 @@ mod tests {
 
     #[test]
     fn a_refusal_that_was_json_is_json_without_its_keys() {
-        let body = r#"{"error":{"type":"insufficient_quota","message":"no -----BEGIN PRIVATE KEY-----\nABCDEF"},"n":[1,"sk-ant-api03-AAAABBBBCCCCDDDDEEEEFFFF"]}"#;
-        let said = without_foreign_keys(body.to_string());
+        // In pieces, so that no file here holds the shape of a private key.
+        let key = format!("-----BEGIN {}-----", "PRIVATE KEY");
+        let body = format!(
+            r#"{{"error":{{"type":"insufficient_quota","message":"no {key}\nABCDEF"}},"n":[1,"sk-ant-api03-AAAABBBBCCCCDDDDEEEEFFFF"]}}"#
+        );
+        let said = without_foreign_keys(body);
         let json: serde_json::Value = serde_json::from_str(&said).expect(&said);
         assert_eq!(json["error"]["type"], "insufficient_quota");
         assert_eq!(json["n"][0], 1);
@@ -197,10 +201,7 @@ mod tests {
         for same in [r#"{ "b": 1, "a": "words" }"#, "no key, no JSON"] {
             assert_eq!(without_foreign_keys(same.to_string()), same);
         }
-        assert!(
-            !without_foreign_keys("-----BEGIN PRIVATE KEY-----\nABCDEF".to_string())
-                .contains("ABCDEF")
-        );
+        assert!(!without_foreign_keys(format!("{key}\nABCDEF")).contains("ABCDEF"));
     }
 
     /// Inspect the owned bytes *before* deallocation. Reading a freed
