@@ -141,3 +141,26 @@ Slow runners and a crowd of runs on one machine also showed tests that asked for
 come to yet. They wait for the thing itself now, and were repeated in a crowd. A debug build looks a
 crash's names up in all of its debug information, which passed the 3 s a record may take, so a debug build has
 30 s. A release has 3 s as before.
+
+## R9 — closed
+
+What the preview of the candidate showed. Block R8 is on `main` as `402e101c6` (#139).
+
+### Closed rows
+
+| ID | Status | Scope | Verification Evidence | Last Measured |
+|---|---|---|---|---|
+| V1-REASON | ✅ | Why the turn's last call failed is written however late the screen is drawn | The comparison of #138 with the `main` before it: 111 scenarios, 754 pairs, 55 better, 1 worse. `p5-mcp-errdata` had lost the reason, and the full comparison of #139 lost it in `p5-mcp-rpcerror`. Two causes, each with a test that failed with the same screen | 2026-12-25 |
+
+### Round section
+
+| Cause | What it did |
+|---|---|
+| The row was looked for down to where the band stood before the update's own rows went in | A machine that draws the call, the answer and the turn's end in one update did not find it. On a hosted Mac 13 of 48 runs lost the reason, in 96 runs on a faster one none |
+| A row that could not be written just then was owed, and nothing asked for the write | It never came |
+
+The first was found by a build that logged what it did, run on the hosted machine itself. Until then only the second was
+known, and it alone did not close the row.
+
+Smoke scenario `10b-approval-mid-turn` sent its second prompt when the gateway had two requests, which can be before the
+turn is on the screen. It waits for the turn now.

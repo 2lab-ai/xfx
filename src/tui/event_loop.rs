@@ -2115,8 +2115,9 @@ fn write_cleanup(out: &mut impl Sink) -> Result<(), Emit> {
 }
 
 /// Whether this tick owes the document anything that writes: a resume's
-/// reset, the rows a screen of another size had, a recolour, a collapse, rows a grown band must carry off, or an
-/// operation the transcript has queued. Asked before an update is assembled,
+/// reset, the rows a screen of another size had, a recolour, a collapse, a row
+/// with more to say, rows a grown band must carry off, or an operation the
+/// transcript has queued. Asked before an update is assembled,
 /// so a tick that owes none of them -- most ticks -- saves nothing and writes
 /// the band alone.
 fn owes_document_write(shell: &Shell, band: &Band) -> bool {
@@ -2124,6 +2125,7 @@ fn owes_document_write(shell: &Shell, band: &Band) -> bool {
         || shell.owes_again()
         || shell.owes_retint()
         || shell.owes_collapse()
+        || !shell.owes_reword().is_empty()
         || shell.owes_document()
         || band.owes_carry(&shell.geometry)
 }
@@ -2772,10 +2774,11 @@ fn commit_document(
     }
     shell.document_landed(document);
     // Rows above that have more to say now that their turn is over. After the
-    // appends, which may be what puts it on the screen; under the rules of the
-    // collapse above.
+    // appends, which may be what puts it on the screen, and so with the band
+    // where they leave it: under where it was, such a row is none of the
+    // document's. Under the rules of the collapse above.
     if !shell.owes_reword().is_empty() {
-        match band.reword_rows(out, shell.owes_reword(), &geometry) {
+        match band.reword_rows(out, shell.owes_reword(), &shell.geometry) {
             Ok(true) => shell.reworded(),
             Ok(false) => {}
             Err(emit) => {
@@ -7436,25 +7439,24 @@ mod tests {
         assert_eq!(fg_of(&back, "# note"), Some(245), "{back:?}");
     }
 
+    fn a_failed_read(id: &str, path: &str) -> [UiEvent; 2] {
+        let [start, _] = a_call(id, path);
+        let ended = UiEvent::ToolResult {
+            call_id: id.to_string(),
+            tool: "read_file".to_string(),
+            ok: false,
+            detail: format!("Path not found: {path}"),
+            outcome: crate::tools::Outcome::Finished,
+            changes: None,
+            file: None,
+        };
+        [start, ended]
+    }
+
     #[test]
     fn a_turns_last_failure_says_why_where_it_stands_once_the_turn_has_ended() {
         // `fx-search-roots-40x120-live`: the reason is for the person once no
         // other call followed, and by then the answer is under the row.
-        let fails = |id: &str, path: &str| {
-            let [start, _] = a_call(id, path);
-            [
-                start,
-                UiEvent::ToolResult {
-                    call_id: id.to_string(),
-                    tool: "read_file".to_string(),
-                    ok: false,
-                    detail: format!("Path not found: {path}"),
-                    outcome: crate::tools::Outcome::Finished,
-                    changes: None,
-                    file: None,
-                },
-            ]
-        };
         let row = "\u{25cf} Couldn't read gone.txt";
         for another_call in [false, true] {
             let mut shell = shell();
@@ -7463,7 +7465,7 @@ mod tests {
             let mut out = screen();
             let now = Instant::now();
             a_turn_under_way(&mut shell, &mut band, &mut out, &mut failures, now);
-            for event in fails("1", "gone.txt") {
+            for event in a_failed_read("1", "gone.txt") {
                 shell.apply(event);
             }
             shell.apply(UiEvent::Delta("It is not there.\n\n".to_string()));
@@ -7489,6 +7491,67 @@ mod tests {
                 assert_eq!(on_screen(&band, row, "Path not found"), Some(247));
             }
         }
+    }
+
+    #[test]
+    fn a_last_failure_whose_turn_ends_in_the_same_update_says_why() {
+        // A slow machine draws the call, the answer and the turn's end at once,
+        // and the band they push down is not where it was when they began.
+        let mut shell = floating();
+        let mut band = Band::new();
+        let mut failures = FrameFailures::default();
+        let mut out = screen();
+        let now = Instant::now();
+        a_turn_under_way(&mut shell, &mut band, &mut out, &mut failures, now);
+        // What came before the call is on the screen.
+        shell.apply(UiEvent::Delta("Let me look.\n\n".to_string()));
+        shell.flush_paced();
+        for _ in 0..3 {
+            tick(&mut shell, &mut band, &mut out, &mut failures, now);
+        }
+        for event in a_failed_read("1", "gone.txt") {
+            shell.apply(event);
+        }
+        shell.apply(UiEvent::Delta("It is not there.\n\n".to_string()));
+        shell.apply(UiEvent::TurnEnded { failure: None });
+        shell.flush_paced();
+        for _ in 0..3 {
+            tick(&mut shell, &mut band, &mut out, &mut failures, now);
+        }
+        let row = "\u{25cf} Couldn't read gone.txt";
+        assert_eq!(
+            row_on_screen(&band, row),
+            Some(format!("{row} \u{b7} Path not found: gone.txt"))
+        );
+    }
+
+    #[test]
+    fn a_last_failures_reason_that_could_not_be_written_at_the_turns_end_is_written_after_it() {
+        // The band has just lost track of the screen when the turn ends, as a
+        // torn frame leaves it, and nothing else is written afterwards.
+        let mut shell = shell();
+        let mut band = Band::new();
+        let mut failures = FrameFailures::default();
+        let mut out = screen();
+        let now = Instant::now();
+        a_turn_under_way(&mut shell, &mut band, &mut out, &mut failures, now);
+        for event in a_failed_read("1", "gone.txt") {
+            shell.apply(event);
+        }
+        shell.apply(UiEvent::Delta("It is not there.\n\n".to_string()));
+        shell.flush_paced();
+        tick(&mut shell, &mut band, &mut out, &mut failures, now);
+        shell.apply(UiEvent::TurnEnded { failure: None });
+        shell.flush_paced();
+        band.force_redraw(&shell.geometry);
+        for _ in 0..3 {
+            tick(&mut shell, &mut band, &mut out, &mut failures, now);
+        }
+        let row = "\u{25cf} Couldn't read gone.txt";
+        assert_eq!(
+            row_on_screen(&band, row),
+            Some(format!("{row} \u{b7} Path not found: gone.txt"))
+        );
     }
 
     #[test]
