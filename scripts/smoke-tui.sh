@@ -7087,6 +7087,11 @@ def scenario_10b(run):
         "the turn to be held on the model, mid-step",
         lambda _t: fixture.request_count() == 2,
     )
+    # The gateway can have both requests before the first frame of the turn, and
+    # a prompt sent before that frame is the next turn's.
+    trial.wait_until(
+        "the turn on the screen", lambda _t: activity_text(trial.peek()) is not None
+    )
     trial.send(steer + "\r")
     grid = wait_for_panel(trial, PERMISSION_TITLE, "the steered turn's question")
     # The handler holding the cut request is let go; its reply has no reader.
