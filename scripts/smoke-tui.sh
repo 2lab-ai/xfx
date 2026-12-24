@@ -5641,8 +5641,8 @@ def scenario_3f(run):
     process by the signal -- read off that terminal while its leader still holds
     it, then a turn after two stops so the resumed session is shown to work.
 
-    What fx does differently here is not asserted (the K-jobctl gap in
-    `.prd/tui-phase4/loop.md`: fx writes nothing on an external `SIGTSTP`, and
+    What fx does differently here is not asserted (K-jobctl, left out in
+    `.prd/09-v1-scope.md`: fx writes nothing on an external `SIGTSTP`, and
     suspends on a typed Ctrl-Z, which xfx reads as a byte); this row holds the
     terminal-safety contract `03-tui-port.md` §"Signals" gives xfx's own stop.
     """

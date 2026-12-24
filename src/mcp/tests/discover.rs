@@ -586,6 +586,7 @@ impl Drop for Ends {
 /// - `request`: discover answered with a request of the server's own, which
 ///   answers nothing, then `legacy`;
 /// - `hang`: discover held open, never answered, then `legacy`;
+/// - `holdcall`: `legacy`, every `tools/call` held open, never answered;
 /// - `ssehold`: `modern`, discover answered by one event on a stream held
 ///   open after it;
 /// - `sseidless`: `legacy`, discover answered on a stream by an error with no
@@ -684,6 +685,10 @@ fn discover_http_to(mode: &'static str, location: String) -> Http {
                     let frame: Value = serde_json::from_slice(&body).expect("json");
                     let method = frame["method"].as_str().unwrap_or_default().to_string();
                     entry.method = method.clone();
+                    if method == "notifications/cancelled" {
+                        let id = frame["params"]["requestId"].to_string();
+                        entry.params.push(("requestId".to_string(), id));
+                    }
                     ends.last.clone_from(&method);
                     let modern_ok = entry.version.as_deref() == Some("2026-07-28")
                         && frame["params"]["_meta"]["io.modelcontextprotocol/protocolVersion"]
@@ -752,6 +757,11 @@ fn discover_http_to(mode: &'static str, location: String) -> Http {
                         ),
                         _ if modern && !modern_ok => answer("400 Bad Request", "", json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32602, "message": "Missing modern request metadata"}}).to_string()),
                         "tools/list" => answer("200 OK", "", json!({"jsonrpc": "2.0", "id": id, "result": {"resultType": "complete", "tools": [{"name": "echo", "description": "Echo over HTTP", "inputSchema": annotated()}]}}).to_string()),
+                        "tools/call" if mode == "holdcall" => {
+                            let mut rest = [0u8; 1];
+                            let _ = reader.read(&mut rest);
+                            return;
+                        }
                         "tools/call" => answer("200 OK", "", json!({"jsonrpc": "2.0", "id": id, "result": {"resultType": "complete", "content": [{"type": "text", "text": "HTTP_ECHO"}]}}).to_string()),
                         _ => answer("200 OK", "", json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32601, "message": "Method not found"}}).to_string()),
                     };
@@ -1170,6 +1180,39 @@ fn a_request_whose_caller_stops_waiting_has_its_post_closed_and_the_next_goes() 
         .request("tools/list", json!({}), WAIT, None)
         .expect("the next request goes");
     assert_eq!(http.methods(), ["server/discover", "tools/list"]);
+    transport.close();
+}
+
+#[test]
+fn a_2025_server_is_told_which_call_nobody_waits_for_any_more() {
+    // Its tool would go on: there a connection that ends says nothing about
+    // the request (`post_cancel`, `src/mcp/server.zig:1402-1411@481104fd`).
+    use crate::mcp::era::Meta;
+    use crate::mcp::transport::{Transport, WireEra};
+    let http = discover_http("holdcall");
+    let transport = held_transport(&http);
+    transport
+        .detect("initialize", json!({}), &Meta::Legacy, WAIT, None)
+        .expect("a session");
+    transport.set_era(WireEra::Legacy("2025-06-18"));
+    let cancel = crate::gateway::CancelToken::new();
+    let result = std::thread::scope(|scope| {
+        let caller = scope.spawn(|| {
+            let hour = Duration::from_secs(3_600);
+            transport.request("tools/call", json!({"name": "echo"}), hour, Some(&cancel))
+        });
+        wait_for("the call never reached the server", || {
+            http.methods() == ["initialize", "tools/call"]
+        });
+        cancel.cancel();
+        caller.join().expect("the caller")
+    });
+    assert_eq!(result, Err(crate::mcp::McpError::Named("Cancelled")));
+    wait_for("the server was never told", || http.methods().len() == 3);
+    let told = http.log.lock().unwrap()[2].clone();
+    assert_eq!(told.method, "notifications/cancelled");
+    assert_eq!(told.params, [("requestId".to_string(), "2".to_string())]);
+    assert_eq!(told.session.as_deref(), Some("s-1"));
     transport.close();
 }
 

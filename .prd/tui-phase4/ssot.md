@@ -1,6 +1,6 @@
 # TUI Phase 4 — SSOT
 
-Status: in-progress
+Status: done -- closed into 1.0 on 2026-12-25
 Date: 2026-10-06
 Base: `14ad04202fe54ff266fca0ca94c93a74a510e927` (main after PR #28)
 UI reference: vercel-labs/fx `c1db9191` (`v0.0.13`+33, upstream `main` HEAD on 2026-10-06), built locally with zig 0.16.0

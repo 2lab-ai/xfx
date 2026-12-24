@@ -1582,6 +1582,49 @@ fn a_command_too_long_to_remember_is_asked_about_and_a_deny_still_reaches_it() {
 }
 
 #[test]
+fn a_change_too_long_to_remember_is_judged_as_if_no_rule_were_kept() {
+    // The key of a write holds the text it writes, so one of a few pages is
+    // longer than any kept key. One rule about something else refused each of
+    // them, in full access too, and nobody was asked.
+    let tree = Tree::new();
+    let store = TempDir::new().unwrap();
+    let rules = store.path().join("permissions.json");
+    let page = "a line of the page\n".repeat(400);
+    assert!(page.len() > session_rules::MAX_IDENTITY_BYTES);
+    let write = |path: &str| json!({ "path": path, "content": page });
+    let small = json!({ "path": "other.txt", "content": "x" });
+    remember(&tree, &rules, Decision::Deny, "write_file", small.clone());
+
+    for (mode, path) in [
+        (PermissionMode::Yolo, "yolo.md"),
+        (PermissionMode::Auto, "auto.md"),
+    ] {
+        succeeds(&remembering(&tree, mode, &rules), "write_file", write(path));
+        assert_eq!(tree.read(path), page);
+    }
+    let prompter = ScriptedPrompter::new(vec![ApprovalAnswer::Once]);
+    let asking = ToolContext::new(AccessScope::primary_only(tree.root()).unwrap())
+        .with_permissions(
+            session(PermissionMode::Ask)
+                .with_session_rules(&rules)
+                .with_prompter(Box::new(prompter.clone())),
+        );
+    succeeds(&asking, "write_file", write("ask.md"));
+    assert_eq!(prompter.asked().len(), 1);
+
+    // The rule there is still decides what it is about.
+    let refused = fails(
+        &remembering(&tree, PermissionMode::Yolo, &rules),
+        "write_file",
+        small,
+    );
+    assert!(
+        refused.contains("a saved-session permission rule denies"),
+        "{refused}"
+    );
+}
+
+#[test]
 fn a_broken_approval_channel_denies_rather_than_defaulting_to_yes() {
     let tree = Tree::new();
     let plan = plan(&tree, "cargo publish");

@@ -114,7 +114,7 @@ into a running command.
 
 - xfx saves each conversation as a session. `xfx --resume last` opens the latest
   one of this folder, and `xfx ask --resume last "..."` continues it from the
-  command line.
+  command line. Both go on with the provider the session used last.
 - `/resume` lists the saved sessions, and `xfx sessions` does so from the command
   line.
 - A session of another folder is not opened by surprise. The interface asks
@@ -129,6 +129,8 @@ into a running command.
 - `AGENTS.md` in a project holds its instructions. xfx reads each one from the
   top of the disk down to your folder, again for every prompt. It does not read
   `CLAUDE.md`.
+- Above your folder, xfx skips an `AGENTS.md` or a `skills/` that belongs to
+  another user. Anybody can put one in a shared folder such as `/tmp`.
 - `~/.xfx/AGENTS.md` holds yours, for every project.
 - xfx tells the model to commit, push or open a pull request only when you ask,
   in the conversation or in your own file. A project's file cannot ask for it.

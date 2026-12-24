@@ -164,3 +164,27 @@ known, and it alone did not close the row.
 
 Smoke scenario `10b-approval-mid-turn` sent its second prompt when the gateway had two requests, which can be before the
 turn is on the screen. It waits for the turn now.
+
+## R10 — closed
+
+What Phase 4 had left open. Block R9 is on `main` as `5083d79db` (#140).
+
+### Closed rows
+
+| ID | Status | Scope | Verification Evidence | Last Measured |
+|---|---|---|---|---|
+| V1-CARRY | ✅ | The twenty rows still open in [Phase 4](../tui-phase4/loop.done.md), each read against the code | Six things were missing and are built. The three that a person meets were run against the source before them, and failed there: the write was refused, the Gateway was asked, and the server was alive a minute after `kill -9` | 2026-12-25 |
+
+### Round section
+
+| What was missing | What it did |
+|---|---|
+| A key past 4,096 bytes was no key at all | After one `/permissions remember`, every write of a few pages, every long MCP call and every long question was refused, in full access too, and nobody was asked. Commands had been fixed before, and the rest had not |
+| `ask --resume` built its provider before it opened the session | A conversation held with one provider went to another one without a word |
+| An MCP server had no guard | One that ignores the end of its input went on after a kill, a crash or a second Ctrl-C |
+| A 2025 server over HTTP was not told of a call given up | Its tool went on |
+| Folders above the workspace were read whoever owned them | For a workspace under `/tmp`, anybody on the machine could write into the prompt. fx reads them |
+| A repository inside the work tree was not looked at | `git status` ran its filter, and `git diff` its `diff.external` when the outer configuration showed submodules whole. The ledger had left it out as something only the user can author. An unpacked archive can carry one |
+
+The last one was reproduced on git 2.56.1 with the options `auto` gives git. With every other program a
+configuration can name armed in the nested repository, nothing else ran.

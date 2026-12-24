@@ -12336,6 +12336,34 @@ fn a_session_that_switched_provider_resumes_on_the_provider_it_recorded_whatever
 }
 
 #[test]
+fn ask_goes_on_with_the_provider_the_session_recorded_and_says_so() {
+    // What the session holds was said to llmux. The profile is back on the
+    // Gateway, and `ask --resume` sent all of it there without a word.
+    let gateway = FakeGateway::start(vec![support::fake_gateway::Reply::Sse(
+        support::fake_gateway::content_only(&["MARKER-GATEWAY-FIRST"]),
+    )]);
+    let daemon = llmux_replies_for_the_switched_session(vec![support::fake_gateway::Reply::Sse(
+        support::fake_llmux::anthropic_answer(&["MARKER-DAEMON-RESUMED"]),
+    )]);
+    let sandbox = Sandbox::new();
+    let (id, llmux_model) = a_session_switched_to_llmux(&sandbox, &gateway, &daemon);
+    let mut command = sandbox.command_with_both(&gateway, &daemon);
+    command.args(["ask", "--resume-id", &id, "third question"]);
+    let ran = xfx::process::output(&mut command).expect("xfx ran");
+    let said = String::from_utf8_lossy(&ran.stdout);
+    let noted = String::from_utf8_lossy(&ran.stderr);
+    assert!(said.contains("MARKER-DAEMON-RESUMED"), "{said}{noted}");
+    assert!(
+        noted.contains("this session continues on llmux, the provider it was recorded on"),
+        "{noted}"
+    );
+    assert_eq!(gateway.request_count(), 1, "the Gateway was asked");
+    let asked = daemon.message_requests();
+    let body: Value = serde_json::from_str(&asked[2].body).expect("a json body");
+    assert_eq!(body["model"], llmux_model);
+}
+
+#[test]
 fn a_session_resumed_onto_a_provider_with_nothing_to_authenticate_with_says_so_and_stays_there() {
     // When the provider the session recorded has nothing to authenticate
     // with, fx's resume stays on it and says so once, under the replay

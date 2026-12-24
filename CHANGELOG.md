@@ -153,6 +153,13 @@ fx v0.0.21.
   and the exit code reach the model, the log and Ctrl+O.
 - The context meter and automatic compaction use llmux's real token counts. They
   read about zero before.
+- One permission rule kept for a session refused every write or MCP call longer than
+  about 4,000 characters, in full access too, and nobody was asked. Such a call is
+  decided as if there were no rule.
+- An MCP server that ignores the end of its input no longer goes on after xfx is
+  killed or crashes.
+- An MCP server on an older protocol over HTTP is told when a call is stopped or takes
+  too long, so its tool can stop too.
 - A search for an MCP tool finds words that are not English.
 - An MCP tool xfx cannot use is counted with the reason, as `left out`, in `/mcp`.
   It vanished without a word before.
@@ -235,6 +242,8 @@ fx v0.0.21.
   about again, once; a remembered deny still holds. An allow rule in your
   settings or from `/allowlist` is about a command's text, so it applies to
   that command in Bash without a new question.
+- `xfx ask --resume` goes on with the provider the session used last, as the full-screen
+  interface does, and says so. It sent the conversation to the provider in your settings.
 - An MCP call may take five minutes, up from one, unless `operation_timeout_ms`
   says otherwise. A `restart_limit` above 0 no longer limits anything.
 - In `.mcp.json`, a variable that is set to nothing is its value and no longer
@@ -260,6 +269,12 @@ fx v0.0.21.
 - Replies, traces and logs also mask cookie headers, `--password`, MySQL's `-p`,
   netrc passwords, Vercel and Google sign-in tokens, xAI keys, and keys that were
   cut short.
+- `auto` runs `git status` and `git diff` without asking. A repository inside the folder,
+  as an archive you unpacked can hold one, could make them run a program of its own. xfx
+  asks first now, or does not let git go into it.
+- `AGENTS.md` and skills in the folders above yours are read only when they belong to you,
+  to root or to the owner of your folder. For a folder under `/tmp`, anybody on the
+  computer could give the model instructions.
 - An allow rule with a wildcard no longer admits a command with `$(`, `${` or a
   backtick after a `[` inside single quotes: Bash 4 and later can run what it
   names, as in `printf -v 'a[$(cmd)]' x`. A rule that is exactly the command

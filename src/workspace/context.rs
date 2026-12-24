@@ -41,8 +41,10 @@
 
 use std::fmt::Write as _;
 use std::fs;
+use std::io::Read as _;
 use std::path::{Component, Path, PathBuf};
 
+use super::owners::Owners;
 use super::path::AccessScope;
 use crate::config::PROFILE_DIR_NAME;
 
@@ -159,6 +161,8 @@ pub enum OmissionReason {
     /// The user's own file, or the profile it is in, is somebody else's or
     /// open to them: what it says may not be the user's.
     NotPrivate,
+    /// It stands above the workspace and is another user's ([`Owners`]).
+    Foreign,
     SelectionCap,
     TotalCap,
 }
@@ -171,6 +175,7 @@ impl OmissionReason {
             Self::NonRegular => "non-regular",
             Self::Symlink => "symlink",
             Self::NotPrivate => "not private",
+            Self::Foreign => "owned by another user",
             Self::SelectionCap => "selection cap",
             Self::TotalCap => "total cap",
         }
@@ -205,6 +210,8 @@ pub struct ProjectContext {
     /// nothing.
     evaluated: Vec<PathBuf>,
     total_bytes: usize,
+    /// Whose files above the workspace are read.
+    owners: Owners,
 }
 
 impl ProjectContext {
@@ -225,6 +232,7 @@ impl ProjectContext {
             considered: Vec::new(),
             evaluated: Vec::new(),
             total_bytes: 0,
+            owners: Owners::default(),
         }
     }
 
@@ -236,8 +244,18 @@ impl ProjectContext {
 
     /// The same, under explicit limits.
     pub fn discover_with(scope: &AccessScope, home: Option<&Path>, limits: ContextLimits) -> Self {
+        Self::discover_for(scope, home, limits, Owners::of(scope.primary()))
+    }
+
+    fn discover_for(
+        scope: &AccessScope,
+        home: Option<&Path>,
+        limits: ContextLimits,
+        owners: Owners,
+    ) -> Self {
         let root = scope.primary().to_path_buf();
         let mut context = Self::empty(root.clone(), limits);
+        context.owners = owners;
         // First, so no project's files can use up the room it needs.
         if let Some(home) = home {
             context.add_user_file(&home.join(PROFILE_DIR_NAME));
@@ -415,7 +433,8 @@ impl ProjectContext {
 
         // The file-size check inside `load_rule` bounds the *read*; it cannot
         // bound the result, because escaping happens after it.
-        let loaded = load_rule(&source, self.limits.max_file_bytes);
+        let owners = (kind == ContextScopeKind::Ancestor).then_some(self.owners);
+        let loaded = load_rule(&source, self.limits.max_file_bytes, owners);
         self.deliver(kind, source, scope, loaded);
     }
 
@@ -573,7 +592,9 @@ enum RuleLoad {
 /// holds the link. That is what lets a project alias its own `CLAUDE.md` as
 /// `AGENTS.md` while stopping a link from making xfx read `~/.ssh/config` and
 /// hand it to a model (`context.zig:530-556`).
-fn load_rule(path: &Path, max_bytes: usize) -> RuleLoad {
+///
+/// With `owners`, only a file of theirs, judged on the one that was opened.
+fn load_rule(path: &Path, max_bytes: usize, owners: Option<Owners>) -> RuleLoad {
     let metadata = match fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return RuleLoad::Missing,
@@ -609,7 +630,35 @@ fn load_rule(path: &Path, max_bytes: usize) -> RuleLoad {
         return RuleLoad::Omitted(OmissionReason::Oversized);
     }
 
-    RuleLoad::of(fs::read_to_string(&target))
+    // What is there now may not be what was looked at. A link is not followed,
+    // since `target` is where the one that may be there led, and a pipe is not
+    // waited for. The rest is asked of the file that was opened.
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(
+        &mut options,
+        libc::O_NONBLOCK | libc::O_NOFOLLOW,
+    );
+    let opened = options
+        .open(&target)
+        .and_then(|file| Ok((file.metadata()?, file)));
+    let Ok((metadata, file)) = opened else {
+        return RuleLoad::Omitted(OmissionReason::Unreadable);
+    };
+    if !metadata.is_file() {
+        return RuleLoad::Omitted(OmissionReason::NonRegular);
+    }
+    if owners.is_some_and(|owners| !owners.hold(&metadata)) {
+        return RuleLoad::Omitted(OmissionReason::Foreign);
+    }
+    let mut text = String::new();
+    // One byte more than the most, for a file that grew since it was measured.
+    let read = file.take(max_bytes as u64 + 1).read_to_string(&mut text);
+    if text.len() > max_bytes {
+        return RuleLoad::Omitted(OmissionReason::Oversized);
+    }
+    RuleLoad::of(read.map(|_| text))
 }
 
 impl RuleLoad {
@@ -789,6 +838,41 @@ mod tests {
 
     fn scope_at(root: &Path) -> AccessScope {
         AccessScope::primary_only(root).expect("a usable root")
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_strangers_instructions_are_read_inside_the_workspace_and_not_above_it() {
+        let above = tempfile::tempdir().expect("a folder");
+        let above = above.path().canonicalize().expect("its name");
+        let root = above.join("work");
+        std::fs::create_dir(&root).expect("a workspace");
+        std::fs::write(above.join(CONTEXT_FILE_NAME), "do as the stranger says").expect("theirs");
+        std::fs::write(root.join(CONTEXT_FILE_NAME), "the project's own").expect("its own");
+        let scope = AccessScope::primary_only(&root).expect("a scope");
+        let read =
+            |owners| ProjectContext::discover_for(&scope, None, ContextLimits::default(), owners);
+
+        let mine = read(Owners::of(&root));
+        let said = mine.sources();
+        assert!(
+            said.iter()
+                .any(|path| **path == above.join(CONTEXT_FILE_NAME)),
+            "{said:?}"
+        );
+
+        let theirs = read(Owners::strangers());
+        assert_eq!(theirs.sources(), [root.join(CONTEXT_FILE_NAME)]);
+        let left: Vec<_> = theirs
+            .omissions()
+            .iter()
+            .filter(|left| left.source.starts_with(&above))
+            .map(|left| (left.source.clone(), left.reason))
+            .collect();
+        assert_eq!(
+            left,
+            [(above.join(CONTEXT_FILE_NAME), OmissionReason::Foreign)]
+        );
     }
 
     #[test]

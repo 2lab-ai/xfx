@@ -166,6 +166,26 @@ pub(crate) fn run_git(
     args: &[&str],
     environment: &[(OsString, OsString)],
 ) -> Result<(std::process::ExitStatus, Vec<u8>), String> {
+    let (status, bytes) = read_git(cwd, args, environment, |stdout| {
+        let mut bytes = Vec::new();
+        stdout
+            .take(MAX_GIT_ANSWER_BYTES as u64 + 1)
+            .read_to_end(&mut bytes)
+            .map(|_| bytes)
+    })?;
+    if bytes.len() > MAX_GIT_ANSWER_BYTES {
+        return Err("git's answer is larger than xfx reads".to_string());
+    }
+    Ok((status, bytes))
+}
+
+/// [`run_git`], its output read by `read` as it comes.
+fn read_git<T: Send + 'static>(
+    cwd: &Path,
+    args: &[&str],
+    environment: &[(OsString, OsString)],
+    read: impl FnOnce(std::process::ChildStdout) -> std::io::Result<T> + Send + 'static,
+) -> Result<(std::process::ExitStatus, T), String> {
     let path = environment
         .iter()
         .find(|(name, _)| name == "PATH")
@@ -190,14 +210,8 @@ pub(crate) fn run_git(
     }
     let mut child = crate::process::spawn(&mut command)
         .map_err(|err| format!("git could not be started: {err}"))?;
-    let mut stdout = child.stdout.take().ok_or("git's output was not captured")?;
-    let reader = std::thread::spawn(move || {
-        let mut bytes = Vec::new();
-        (&mut stdout)
-            .take(MAX_GIT_ANSWER_BYTES as u64 + 1)
-            .read_to_end(&mut bytes)
-            .map(|_| bytes)
-    });
+    let stdout = child.stdout.take().ok_or("git's output was not captured")?;
+    let reader = std::thread::spawn(move || read(stdout));
     let started = Instant::now();
     let status = loop {
         match child.try_wait() {
@@ -209,21 +223,113 @@ pub(crate) fn run_git(
                 let _ = child.kill();
                 let _ = child.wait();
                 return Err(format!(
-                    "git did not finish reading its configuration in {} s",
+                    "git did not answer in {} s",
                     GIT_ANSWER_DEADLINE.as_secs()
                 ));
             }
             Err(err) => return Err(format!("git could not be waited for: {err}")),
         }
     };
-    let bytes = reader
+    let answer = reader
         .join()
         .map_err(|_| "git's output could not be read".to_string())?
         .map_err(|err| format!("git's output could not be read: {err}"))?;
-    if bytes.len() > MAX_GIT_ANSWER_BYTES {
-        return Err("git's answer is larger than xfx reads".to_string());
+    Ok((status, answer))
+}
+
+/// The most repositories looked into inside one work tree.
+const MAX_NESTED: usize = 1024;
+
+/// The directories inside `cwd`'s work tree that its index names as
+/// repositories of their own, checked out or not, and those inside them. Git
+/// runs itself in each on `status` and `diff`, and only the index says which
+/// they are: a submodule need not be in `.gitmodules`, and one made by hand
+/// keeps its git directory in its own `.git`. Git is asked where the work tree
+/// is and what the index holds, so it is read as git reads it.
+///
+/// None where git finds no work tree: it goes into no other repository there.
+pub(crate) fn nested_repositories(
+    cwd: &Path,
+    environment: &[(String, String)],
+) -> Result<Vec<PathBuf>, String> {
+    let environment = plan_environment(environment);
+    let mut found: Vec<PathBuf> = Vec::new();
+    let mut next = Some(cwd.to_path_buf());
+    let mut looked = 0;
+    while let Some(dir) = next {
+        found.extend(gitlinks(&dir, &environment)?);
+        if found.len() > MAX_NESTED {
+            return Err(format!(
+                "`{}` holds more than {MAX_NESTED} repositories",
+                cwd.display()
+            ));
+        }
+        // One not checked out holds nothing for git to go into.
+        while found
+            .get(looked)
+            .is_some_and(|dir| std::fs::symlink_metadata(dir.join(".git")).is_err())
+        {
+            looked += 1;
+        }
+        next = found.get(looked).cloned();
+        looked += 1;
     }
-    Ok((status, bytes))
+    Ok(found)
+}
+
+/// The paths `dir`'s index holds as commits of another repository.
+fn gitlinks(dir: &Path, environment: &[(OsString, OsString)]) -> Result<Vec<PathBuf>, String> {
+    let (status, top) = run_git(dir, &["rev-parse", "--show-toplevel"], environment)?;
+    let Some(top) = top.strip_suffix(b"\n").filter(|_| status.success()) else {
+        return Ok(Vec::new());
+    };
+    let top = PathBuf::from(OsStr::from_bytes(top));
+    let arguments = [
+        "-c",
+        "core.fsmonitor=false",
+        "ls-files",
+        "--stage",
+        "--full-name",
+        "-z",
+    ];
+    // Read as it comes, since a large index has many megabytes of files.
+    let (status, links) = read_git(&top, &arguments, environment, |stdout| {
+        std::io::BufRead::split(std::io::BufReader::new(stdout), 0)
+            .filter(|entry| {
+                entry
+                    .as_ref()
+                    .map_or(true, |entry| entry.starts_with(b"160000 "))
+            })
+            .take(MAX_NESTED + 1)
+            .collect::<std::io::Result<Vec<_>>>()
+    })?;
+    if !status.success() && links.len() <= MAX_NESTED {
+        return Err(format!(
+            "git could not list its index in `{}` ({status})",
+            top.display()
+        ));
+    }
+    links
+        .iter()
+        .map(|entry| {
+            let tab = entry.iter().position(|byte| *byte == b'\t');
+            let tab = tab.ok_or("git's index listing has an entry with no path")?;
+            Ok(top.join(OsStr::from_bytes(&entry[tab + 1..])))
+        })
+        .collect()
+}
+
+/// `environment`, a plan's, with what every query adds to it.
+fn plan_environment(environment: &[(String, String)]) -> Vec<(OsString, OsString)> {
+    environment
+        .iter()
+        .map(|(name, value)| (name.into(), value.into()))
+        .chain(
+            query_environment(None)
+                .into_iter()
+                .filter(|(name, _)| name != "LANG" && name != "LC_ALL"),
+        )
+        .collect()
 }
 
 /// The variables every query of git's configuration runs with: no pager, no
@@ -317,15 +423,7 @@ pub(crate) fn configured_hooks(
     cwd: &Path,
     environment: &[(String, String)],
 ) -> Result<bool, String> {
-    let environment: Vec<(OsString, OsString)> = environment
-        .iter()
-        .map(|(name, value)| (name.into(), value.into()))
-        .chain(
-            query_environment(None)
-                .into_iter()
-                .filter(|(name, _)| name != "LANG" && name != "LC_ALL"),
-        )
-        .collect();
+    let environment = plan_environment(environment);
     let (status, _) = run_git(
         cwd,
         &[

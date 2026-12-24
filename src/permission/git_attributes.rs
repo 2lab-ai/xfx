@@ -26,7 +26,9 @@
 //! valid, and a guess at "valid" is a check that could be wrong in the unsafe
 //! direction. For each, its `commondir` (a linked worktree reads the main
 //! repository's `info/attributes`) and every submodule's below `modules/` (a
-//! `git status` runs one in each).
+//! `git status` runs one in each). One checked out by hand is not there but in
+//! its own `.git`, so the index is asked which directories are repositories
+//! ([`super::gitconfig::nested_repositories`]).
 
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -41,13 +43,23 @@ const MAX_ATTRIBUTES_BYTES: u64 = 1024 * 1024;
 const MAX_MODULE_ENTRIES: usize = 16_384;
 
 /// Why auto does not run `git` in `cwd`, or `None` when no attribute file a
-/// git directory of it holds selects a driver.
-pub(crate) fn driver_hold(cwd: &Path) -> Option<String> {
-    check(cwd).err()
+/// git directory of it holds, or one of a repository inside it, selects a
+/// driver. `environment` is the plan's.
+pub(crate) fn driver_hold(cwd: &Path, environment: &[(String, String)]) -> Option<String> {
+    check(cwd, environment).err()
 }
 
-fn check(cwd: &Path) -> Result<(), String> {
-    for dir in repository_dirs(cwd)? {
+fn check(cwd: &Path, environment: &[(String, String)]) -> Result<(), String> {
+    // First what the directories say, so that git is not run in one of them
+    // for nothing.
+    let mut dirs = repository_dirs(cwd)?;
+    if dirs.is_empty() {
+        return Ok(());
+    }
+    for nested in super::gitconfig::nested_repositories(cwd, environment)? {
+        dirs.extend(own_dirs(&nested)?);
+    }
+    for dir in dirs {
         attributes(&dir.join("info").join("attributes"))?;
     }
     Ok(())
@@ -57,8 +69,18 @@ fn check(cwd: &Path) -> Result<(), String> {
 /// `cwd` up, a linked worktree's common directory, and every submodule's
 /// below `modules/`.
 pub(crate) fn repository_dirs(cwd: &Path) -> Result<Vec<PathBuf>, String> {
+    with_theirs(git_dirs(cwd)?)
+}
+
+/// The git directories of the repository checked out in `dir`.
+fn own_dirs(dir: &Path) -> Result<Vec<PathBuf>, String> {
+    with_theirs(dot_git(dir)?.into_iter().collect())
+}
+
+/// `git_dirs`, each with its common directory and its submodules'.
+fn with_theirs(git_dirs: Vec<PathBuf>) -> Result<Vec<PathBuf>, String> {
     let mut found: Vec<PathBuf> = Vec::new();
-    for git_dir in git_dirs(cwd)? {
+    for git_dir in git_dirs {
         let mut dirs = vec![git_dir.clone()];
         if let Some(common) = common_dir(&git_dir)? {
             dirs.push(common);
@@ -77,18 +99,23 @@ pub(crate) fn repository_dirs(cwd: &Path) -> Result<Vec<PathBuf>, String> {
 fn git_dirs(cwd: &Path) -> Result<Vec<PathBuf>, String> {
     let mut found = Vec::new();
     for dir in cwd.ancestors() {
-        let dot_git = dir.join(".git");
-        match std::fs::metadata(&dot_git) {
-            Ok(metadata) if metadata.is_dir() => found.push(dot_git),
-            Ok(_) => found.push(git_file_target(&dot_git, dir)?),
-            Err(err) if absent(&err) => {}
-            Err(err) => return Err(uninspectable(&dot_git, &err)),
-        }
+        found.extend(dot_git(dir)?);
         if is_git_dir(dir)? {
             found.push(dir.to_path_buf());
         }
     }
     Ok(found)
+}
+
+/// The git directory `dir`'s own `.git` is or names.
+fn dot_git(dir: &Path) -> Result<Option<PathBuf>, String> {
+    let dot_git = dir.join(".git");
+    match std::fs::metadata(&dot_git) {
+        Ok(metadata) if metadata.is_dir() => Ok(Some(dot_git)),
+        Ok(_) => git_file_target(&dot_git, dir).map(Some),
+        Err(err) if absent(&err) => Ok(None),
+        Err(err) => Err(uninspectable(&dot_git, &err)),
+    }
 }
 
 /// The directory a `.git` file names (`gitdir: <path>`), relative to `dir`.

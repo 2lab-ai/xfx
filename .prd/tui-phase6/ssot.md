@@ -1,6 +1,6 @@
 # TUI Phase 6 — SSOT (`fx v0.0.16` -> `fx v0.0.20`)
 
-Status: in-progress
+Status: done -- closed into 1.0 on 2026-12-22
 
 [Open work](loop.md) and [completed rounds](loop.done.md) separate implementation,
 delivery and observation. The target changed from fx v0.0.19 to fx v0.0.20 on 2026-12-11.

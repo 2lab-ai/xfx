@@ -35,13 +35,13 @@ would break the integration rather than disambiguate it.
 
 This file's citations are read at the original pin,
 `580a0c5da9386317251968c09c1cee69e763487a`. `docs/parity.md` has moved on: it
-records behavior measured against fx v0.0.16 (`481104fd`) and the earlier pins
-`c1db9191` (fx 0.0.13) and the original one for the rows and citations written
-against them.
+records behavior measured against fx v0.0.21 (`1790ba8e`), and a row or a
+citation written against an earlier pin -- v0.0.20, v0.0.16 (`481104fd`),
+`c1db9191` (fx 0.0.13) or the original one -- names it.
 
-Of what upstream added after the original pin, xfx 0.2.0 has workspace skills
-(under `.xfx/skills`) and provider switching inside a session (`/provider`).
-It does not have Codex or Grok subscription OAuth,
+Of what upstream added after the original pin, xfx 1.0 has workspace skills
+(under `.xfx/skills`), provider switching inside a session (`/provider`), goals,
+themes and MCP servers. It does not have Codex or Grok subscription OAuth,
 ACP or the WASM SDK, and `docs/parity.md` records each of those as absent.
 
 The 1.0 sweep measures xfx against v0.0.21. Its [ledger](scripts/fxcap/parity-ledger.toml)
