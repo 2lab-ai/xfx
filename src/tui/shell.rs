@@ -59635,10 +59635,19 @@ mod tests {
         // paste is not a typed space (`dismissMentionSkillsMenuForSpace`) --
         // and opens the `@` list under it: nothing is read for that list
         // until the menu goes.
-        let root = tempfile::tempdir().expect("a root");
-        // A folder that is not there is asked of the index as well.
-        std::fs::create_dir_all(root.path().join("work/src")).expect("work/src");
-        let mut shell = skilled_in(root, 40, 120);
+        // `src` is there, in the workspace the list reads: a folder that is not
+        // is asked of the index as well.
+        let (_workspace, mut shell) = in_ws2(40, 120);
+        let skills = skills_root(&["zz"]);
+        let demo = skills.path().join(".xfx/skills/demo");
+        std::fs::create_dir_all(&demo).expect("a skill");
+        std::fs::write(
+            demo.join("SKILL.md"),
+            "---\nname: demo\ndescription: Demo skill\n---\n",
+        )
+        .expect("SKILL.md");
+        shell.skills = HeldSkills::new(skills.path(), None);
+        shell.skills.settle_now();
         shell.route_bytes(b"$");
         let base = shell.files_for_test().started_for_test();
         let walks = shell.files_for_test().walks_for_test();
@@ -59661,7 +59670,15 @@ mod tests {
         shell.settle_band(Instant::now());
         assert!(shell.skills_menu.is_none());
         assert!(shell.file_picker.is_some(), "Escape closed the list too");
-        // Round 5: the folder's listing, and no walk for a folder query.
+        // Round 5: the folder's listing, and no walk for a folder query, once
+        // its answer has come too.
+        super::super::file_index::tests::settled(shell.files_for_test(), |files| {
+            matches!(
+                files.lookup("src/"),
+                super::super::file_index::Lookup::Rows(_)
+            )
+        });
+        shell.settle_band(Instant::now());
         assert_eq!(shell.files_for_test().started_for_test(), base + 1);
         assert_eq!(shell.files_for_test().walks_for_test(), walks);
     }
