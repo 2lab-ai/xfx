@@ -42,7 +42,9 @@ atexit.register(lambda: [shutil.rmtree(d, True) for d in _SCRATCH])
 
 
 def scratch():
-    d = tempfile.mkdtemp(prefix="fxsw-test.", dir=os.environ.get("TMPDIR") or "/tmp")
+    # Not under TMPDIR: a macOS one is so long that a sweep under it has no room
+    # left for its sockets, and is refused.
+    d = tempfile.mkdtemp(prefix="fxsw-test.", dir="/tmp")
     _SCRATCH.append(d)
     return d
 

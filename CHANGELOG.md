@@ -111,6 +111,8 @@ fx v0.0.21.
   not when the model has none.
 - `/skills` and the list after `/allowlist add tool ` and `/sound ` no longer offer
   what xfx refuses.
+- A second Ctrl+C at the moment a turn of `xfx ask` or the line shell ended could leave
+  the terminal marking pastes for your shell.
 - Escape twice clears the draft only when nothing was typed in between.
 - xfx says at launch when a session cannot be saved because `HOME` is not set.
 - A session whose images are missing or cannot be read says so. It said `xfx: Io` or

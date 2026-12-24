@@ -138,6 +138,7 @@ mod on_unix {
     use std::io::{self, BufRead, IsTerminal, StdinLock, Write};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Mutex, MutexGuard, PoisonError};
+    use std::time::{Duration, Instant};
 
     use rustix::termios::{LocalModes, OptionalActions, SpecialCodeIndex, Termios};
 
@@ -154,8 +155,44 @@ mod on_unix {
     /// The one standard input's.
     static PASTES: Mutex<Pastes> = Mutex::new(Pastes::new());
 
-    /// Whether the terminal is asked to mark pastes now.
-    static MARKING: AtomicBool = AtomicBool::new(false);
+    /// The one terminal's.
+    static MARKS: Marks = Marks::new();
+
+    /// Whether the terminal marks pastes for xfx.
+    pub(super) struct Marks {
+        /// It is to: a question asks for it again.
+        on: AtomicBool,
+        /// It was asked to, and what asks it to stop is not written yet. Three
+        /// can end it -- the turn, a second Ctrl-C on a thread of its own and a
+        /// signal -- and the last two end the process: one that came between
+        /// another's look at `on` and its write would leave the terminal
+        /// marking pastes for the shell after xfx. Said twice it does nothing.
+        owed: AtomicBool,
+    }
+
+    impl Marks {
+        pub(super) const fn new() -> Self {
+            Self {
+                on: AtomicBool::new(false),
+                owed: AtomicBool::new(false),
+            }
+        }
+
+        pub(super) fn begin(&self) {
+            self.owed.store(true, Ordering::Release);
+            self.on.store(true, Ordering::Release);
+        }
+
+        /// `write`s what asks the terminal to stop, unless that is written. Safe
+        /// in a signal's handler when `write` is.
+        pub(super) fn end(&self, write: impl FnOnce()) {
+            self.on.store(false, Ordering::Release);
+            if self.owed.load(Ordering::Acquire) {
+                write();
+                self.owed.store(false, Ordering::Release);
+            }
+        }
+    }
 
     fn pastes() -> MutexGuard<'static, Pastes> {
         PASTES.lock().unwrap_or_else(PoisonError::into_inner)
@@ -168,7 +205,7 @@ mod on_unix {
         let mut input = io::stdin().lock();
         let mut stderr = io::stderr();
         let before = drop_waiting(&mut input);
-        if MARKING.load(Ordering::Acquire) {
+        if MARKS.on.load(Ordering::Acquire) {
             // Again, for a shell that took the mode back while xfx was stopped.
             stderr.write_all(MARK_PASTES.as_bytes())?;
         }
@@ -283,7 +320,7 @@ mod on_unix {
             return None;
         }
         let owned = ENDING.map(|signal| own(signal).then_some(signal));
-        MARKING.store(true, Ordering::Release);
+        MARKS.begin();
         let _ = io::stderr().write_all(MARK_PASTES.as_bytes());
         Some(PasteMarks { owned })
     }
@@ -306,8 +343,29 @@ mod on_unix {
 
     /// Asks the terminal to stop, if it was asked: for an exit no drop sees.
     pub(crate) fn leave_paste_marks() {
-        if MARKING.swap(false, Ordering::AcqRel) {
-            let _ = io::stderr().write_all(LEAVE_PASTES.as_bytes());
+        MARKS.end(|| {
+            // A Ctrl-C makes the system throw away what the terminal has not
+            // read, and nothing tells that from its having read it. So it is
+            // said again once the first is gone: one key cannot take both.
+            for _ in 0..2 {
+                let _ = io::stderr().write_all(LEAVE_PASTES.as_bytes());
+                until_gone();
+            }
+        });
+    }
+
+    /// Waits until nothing that was written waits for the terminal, for a moment
+    /// at most. Linux's holds nothing back and says 0 at once.
+    fn until_gone() {
+        let until = Instant::now() + Duration::from_millis(200);
+        loop {
+            let mut unread: libc::c_int = 0;
+            // SAFETY: `TIOCOUTQ` writes one `int` to the address it is given.
+            let asked = unsafe { libc::ioctl(libc::STDERR_FILENO, libc::TIOCOUTQ, &mut unread) };
+            if asked != 0 || unread <= 0 || Instant::now() >= until {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(1));
         }
     }
 
@@ -337,7 +395,7 @@ mod on_unix {
     }
 
     extern "C" fn leave_and_end(signal: libc::c_int) {
-        if MARKING.swap(false, Ordering::AcqRel) {
+        MARKS.end(|| {
             // SAFETY: `write` and `raise` are async-signal-safe.
             unsafe {
                 libc::write(
@@ -346,7 +404,7 @@ mod on_unix {
                     LEAVE_PASTES.len(),
                 );
             }
-        }
+        });
         // SAFETY: as above.
         unsafe { libc::raise(signal) };
     }
@@ -355,6 +413,29 @@ mod on_unix {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_exit_between_a_turns_look_and_its_write_still_leaves_no_paste_marked() {
+        use std::cell::Cell;
+        let written = Cell::new(0);
+        let write = || written.set(written.get() + 1);
+        let marks = on_unix::Marks::new();
+        marks.end(write);
+        assert_eq!(written.get(), 0, "never asked to mark any");
+        marks.begin();
+        // The turn is about to write when the exit comes, which writes first.
+        marks.end(|| {
+            marks.end(write);
+            assert_eq!(
+                written.get(),
+                1,
+                "the exit left it to a write that never came"
+            );
+            write();
+        });
+        marks.end(write);
+        assert_eq!(written.get(), 2, "it was written, so nothing is owed");
+    }
 
     #[test]
     fn a_paste_is_open_from_its_start_mark_to_its_end_over_every_read() {
