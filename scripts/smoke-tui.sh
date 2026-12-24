@@ -8513,7 +8513,7 @@ def scenario_16(run):
         "an unknown sequence offers nothing at all: %r" % (panel_rows_text(empty),),
     )
 
-    # --- Escape closes it, and keeps it closed while the word grows ---------
+    # --- Escape closes it until the text changes, as in fx ------------------
     trial.send(b"\x15")
     trial.send("/hel")
     trial.wait_until(
@@ -8539,13 +8539,8 @@ def scenario_16(run):
     )
     trial.send("p")
     trial.wait_until(
-        "the next letter to reach the composer",
-        lambda _t: composer_text(trial.peek()) == "/help",
-    )
-    grown = trial.grid("menu-suppressed")
-    run.require(
-        offered(grown) == [],
-        "the dismissal survived the next letter of the same word: %r" % offered(grown),
+        "the next letter to open it again",
+        lambda _t: composer_text(trial.peek()) == "/help" and offered(trial.peek()) == ["/help"],
     )
 
     # --- and the trigger resets once the word is gone -----------------------
