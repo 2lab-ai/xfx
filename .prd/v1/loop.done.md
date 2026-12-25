@@ -193,3 +193,9 @@ The guard starts between a server and its hand-over to xfx, which made that a fe
 server that had written its id for one that a stop takes, and failed on both hosted Linux machines. They wait for the
 hand-over now. With a hand-over made 0.7 s late, the old ones fail with the same words and the new ones pass. A stop
 before the hand-over leaves the close to the try and waits for it, which has a test of its own.
+
+The next hosted run failed once more, on one machine of five, in a case this round did not touch: a prompt typed right
+behind the first one was to wait for the next turn. It waits only while the turn has not opened. After that it is a steer,
+which the running turn had already taken, so an Escape had nothing to drop. Sent late on purpose, the old case fails with
+the same words. Two cases now put an image in that prompt, which makes it wait whenever it comes. With the drop switched
+off, the one about Escape fails.
