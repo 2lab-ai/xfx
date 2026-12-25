@@ -537,47 +537,55 @@ async fn run_ask(
         }
     };
 
+    // A resumed session is found first: it says which provider it goes on
+    // with, and its prompts are not for another one. No turn is written in it
+    // before that provider can be asked.
+    let resumed = match resumed_session(config, &request) {
+        Ok(resumed) => resumed,
+        Err(err) => {
+            let mut sink = plain_sink(&request, stdout, stdout_is_terminal, stderr);
+            return quiet(fail_turn(sink.as_mut(), session_refusal(&request, err)));
+        }
+    };
+    let elsewhere = resumed
+        .as_ref()
+        .and_then(|(_, resumed)| recorded_provider(resumed.session.state()))
+        .filter(|provider| *provider != config.provider)
+        .map(|provider| RuntimeConfig {
+            provider,
+            ..config.clone()
+        });
+    let config = elsewhere.as_ref().unwrap_or(config);
+    if elsewhere.is_some() {
+        writeln!(
+            stderr,
+            "xfx ask: this session continues on {}, the provider it was recorded on; \
+             /provider in the full-screen xfx moves it",
+            config.provider.label()
+        )?;
+    }
+
     // The provider is built next because it is free, it leaks nothing, and it is
     // the way an `ask` most often cannot start at all: no credential on the
-    // Gateway backend, no daemon url on the llmux one. Building it before the
+    // Gateway backend, no daemon url on the llmux one. Building it before a new
     // session is opened is also what keeps such a machine from accumulating one
     // empty session per failed attempt.
     let cancel = CancelToken::new();
     let bundle = match Bundle::select(config, &cancel) {
         Ok(bundle) => bundle,
         Err(message) => {
-            let mut sink: Box<dyn EventSink> = if request.json {
-                Box::new(JsonlSink::new(stdout).on_terminal(stdout_is_terminal))
-            } else {
-                Box::new(TextSink::new(stdout, stderr))
-            };
+            let mut sink = plain_sink(&request, stdout, stdout_is_terminal, stderr);
             return quiet(fail_turn(sink.as_mut(), message));
         }
     };
 
     // The session, before anything is asked of a model. A resume that names a
     // session that does not exist must fail before a token is spent.
-    // Upstream's `ask` has no sentence for a session a prompt image's blob is
-    // gone from, nor for a request such an image fails: the error goes up and
-    // its name is printed, `fx: <Error>`, or with `--json` is the error. xfx
-    // has one for the first, and `--json` keeps the name
-    // (`askErrorNotice`, `cli_ask.zig:1189-1197@481104fd`; `:1306-1326`,
-    // `:1802-1823`; `tryWriteErrorMessage`, `app_entry_runtime.zig:563-567`).
-    let failure = match open_session(config, &request, mode) {
-        Ok(opened) => Ok(opened),
-        Err(SessionError::Unreadable { error, .. }) if request.json => Err(error.to_string()),
-        Err(err @ SessionError::Unreadable { .. }) => Err(format!("xfx: {err}")),
-        Err(err) => Err(err.to_string()),
-    };
-    let mut opened = match failure {
+    let mut opened = match open_session(config, &request, mode, resumed) {
         Ok(opened) => opened,
-        Err(message) => {
-            let mut sink: Box<dyn EventSink> = if request.json {
-                Box::new(JsonlSink::new(stdout).on_terminal(stdout_is_terminal))
-            } else {
-                Box::new(TextSink::new(stdout, stderr))
-            };
-            return quiet(fail_turn(sink.as_mut(), message));
+        Err(err) => {
+            let mut sink = plain_sink(&request, stdout, stdout_is_terminal, stderr);
+            return quiet(fail_turn(sink.as_mut(), session_refusal(&request, err)));
         }
     };
 
@@ -832,11 +840,9 @@ async fn run_ask(
 /// which is the model a fresh session starts in. The TUI's resume has the same
 /// rule (`crate::tui::worker::Resumption::selection`).
 ///
-/// Only on the provider the session recorded, which is the one this `ask`
-/// goes to: upstream restores the provider with the model (`:1037`), and this
-/// `ask` cannot -- its provider was built before the session was opened -- so
-/// a session recorded on another provider, or on none, keeps the launch's
-/// rule: its model only when no setting chose one.
+/// `config` has the session's own provider by now, as upstream restores the
+/// provider with the model (`:1037`). A session that recorded none keeps the launch's rule:
+/// its model only when no setting chose one.
 ///
 /// **Never a model xfx would not have written**
 /// ([`crate::provider::model::model_id_problem`]), as the TUI's rule never
@@ -848,8 +854,7 @@ fn resumed_model<'a>(config: &'a RuntimeConfig, state: &'a DurableState) -> &'a 
         None => &state.model,
         Some(_) => &config.model,
     };
-    let recorded = state.provider.as_deref().and_then(ProviderId::parse);
-    if recorded == Some(config.provider) {
+    if recorded_provider(state) == Some(config.provider) {
         if config.sources.model == SettingSource::ProcessOverride {
             &config.model
         } else {
@@ -860,6 +865,13 @@ fn resumed_model<'a>(config: &'a RuntimeConfig, state: &'a DurableState) -> &'a 
     } else {
         &config.model
     }
+}
+
+/// The provider the session last recorded, which a resume goes on with, here
+/// and in the TUI, whatever the profile says by now: what the session holds was
+/// said to that one.
+fn recorded_provider(state: &DurableState) -> Option<ProviderId> {
+    state.provider.as_deref().and_then(ProviderId::parse)
 }
 
 /// `ask`'s events, a request a copy failed said as upstream's `ask` says it:
@@ -950,7 +962,65 @@ struct OpenedSession {
     moved: Option<crate::session::Moved>,
 }
 
-/// Creates or resumes the session this invocation writes to.
+/// Why the turn's session cannot be used, as `ask` says it.
+///
+/// Upstream's `ask` has no sentence for a session a prompt image's blob is
+/// gone from, nor for a request such an image fails: the error goes up and
+/// its name is printed, `fx: <Error>`, or with `--json` is the error. xfx
+/// has one for the first, and `--json` keeps the name
+/// (`askErrorNotice`, `cli_ask.zig:1189-1197@481104fd`; `:1306-1326`,
+/// `:1802-1823`; `tryWriteErrorMessage`, `app_entry_runtime.zig:563-567`).
+fn session_refusal(request: &AskRequest, err: SessionError) -> String {
+    match err {
+        SessionError::Unreadable { error, .. } if request.json => error.to_string(),
+        err @ SessionError::Unreadable { .. } => format!("xfx: {err}"),
+        err => err.to_string(),
+    }
+}
+
+/// Where a turn that never starts says so.
+fn plain_sink<'a>(
+    request: &AskRequest,
+    stdout: &'a mut dyn Write,
+    stdout_is_terminal: bool,
+    stderr: &'a mut dyn Write,
+) -> Box<dyn EventSink + 'a> {
+    if request.json {
+        Box::new(JsonlSink::new(stdout).on_terminal(stdout_is_terminal))
+    } else {
+        Box::new(TextSink::new(stdout, stderr))
+    }
+}
+
+/// The saved session this invocation goes on with, its lock held, and the
+/// store it is in. The turn its last process left is still open, and what
+/// [`SessionStore::resume`] itself puts right is done.
+fn resumed_session(
+    config: &RuntimeConfig,
+    request: &AskRequest,
+) -> Result<Option<(SessionStore, crate::session::store::Resumed)>, SessionError> {
+    let Some(selector) = request.resume.as_ref().filter(|_| !request.no_save) else {
+        return Ok(None);
+    };
+    let store = SessionStore::open(recorded_in(config)?)?;
+    let resumed = store.resume(selector, &config.workspace_root)?;
+    Ok(Some((store, resumed)))
+}
+
+/// The profile this invocation is recorded in.
+fn recorded_in(config: &RuntimeConfig) -> Result<&Path, SessionError> {
+    config
+        .profile_dir
+        .as_deref()
+        .ok_or_else(|| SessionError::Unavailable {
+            detail: "xfx cannot record this turn because no home directory is set; \
+                     rerun with --no-save to ask without recording"
+                .to_string(),
+        })
+}
+
+/// Creates the session this invocation writes to, or goes on with `resumed`.
+/// `config` has the provider the turn is sent to.
 ///
 /// `--no-save` returns an empty result without touching the filesystem, so the
 /// flag's promise is kept by there being no code path that could break it: not
@@ -959,6 +1029,7 @@ fn open_session(
     config: &RuntimeConfig,
     request: &AskRequest,
     mode: PermissionMode,
+    resumed: Option<(SessionStore, crate::session::store::Resumed)>,
 ) -> Result<OpenedSession, SessionError> {
     let empty = OpenedSession {
         recorder: None,
@@ -971,18 +1042,8 @@ fn open_session(
     if request.no_save {
         return Ok(empty);
     }
-    let Some(profile_dir) = config.profile_dir.as_deref() else {
-        return Err(SessionError::Unavailable {
-            detail: "xfx cannot record this turn because no home directory is set; \
-                     rerun with --no-save to ask without recording"
-                .to_string(),
-        });
-    };
-
-    let store = SessionStore::open(profile_dir)?;
-    match &request.resume {
-        Some(selector) => {
-            let resumed = store.resume(selector, &config.workspace_root)?;
+    match resumed {
+        Some((store, resumed)) => {
             let mut recorder = SessionRecorder::new(store, resumed.session);
             // Nobody is here to answer what its last turn may have asked.
             recorder.conclude_left_turn();
@@ -1002,6 +1063,7 @@ fn open_session(
             })
         }
         None => {
+            let store = SessionStore::open(recorded_in(config)?)?;
             let session = store.create(
                 SessionId::generate(),
                 NewSession {

@@ -16,7 +16,7 @@
 //! for it, the end of its conversation -- and the end of xfx, however that
 //! comes. For the last one there may be no code of xfx's to run: a crash,
 //! `kill -9`, a signal that ends the process inside its handler. So each
-//! command has a **guard** ([`guard`]), a `/bin/sh` that waits on a pipe whose
+//! command has a **guard** ([`crate::process::guard`]), a `/bin/sh` that waits on a pipe whose
 //! other end only xfx holds. The kernel closes that end when xfx is gone, for
 //! any reason, and the guard then ends the command. Upstream's supervisor
 //! waits on the same kind of pipe (`foregroundSessionOwnerAlive`,
@@ -31,7 +31,6 @@
 //! daemon -- which no way of ending a command reaches, and everything, if the
 //! guard itself was killed before xfx was.
 
-use std::io;
 use std::process::{Child, Stdio};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
@@ -63,29 +62,6 @@ const SETTLED_IN: Duration = Duration::from_secs(10);
 /// command answers with its result (`default_steer_yield_grace_ms`,
 /// `managed_execution.zig:88-91@v0.0.21`).
 const STEERED_GRACE: Duration = Duration::from_secs(1);
-
-/// What a terminal, a `kill 0` in the command or a stop sends the group, and the
-/// guard ignores: from before its `exec`, because the command starts next and a
-/// `trap` is not there until the shell has read it.
-#[cfg(unix)]
-const GUARD_IGNORES: [libc::c_int; 11] = [
-    libc::SIGHUP,
-    libc::SIGINT,
-    libc::SIGQUIT,
-    libc::SIGTERM,
-    libc::SIGTSTP,
-    libc::SIGTTIN,
-    libc::SIGTTOU,
-    libc::SIGPIPE,
-    libc::SIGALRM,
-    libc::SIGUSR1,
-    libc::SIGUSR2,
-];
-
-/// What the guard runs. It waits for the end of its input, which is xfx's: the
-/// command is asked to stop, and killed a second later with whatever it
-/// started. The guard is in the group and goes with it.
-const GUARD: &str = "read -r _; kill -TERM 0; sleep 1; kill -KILL 0";
 
 /// The commands of one conversation.
 #[derive(Default)]
@@ -208,7 +184,7 @@ impl Commands {
 
         // The guard first: from the command's first instruction there is
         // something that ends it.
-        let mut guard = guard().map_err(|err| {
+        let mut guard = crate::process::guard(0).map_err(|err| {
             format!("could not start /bin/sh, which ends the command if xfx is gone: {err}")
         })?;
         // The guard's process group, so a stop can reach every process the
@@ -525,28 +501,6 @@ impl Running {
     }
 }
 
-/// Starts a guard: see the head of this module. Its input is the pipe, and
-/// `Child` holds the end that has to stay open. Nothing of xfx's environment
-/// reaches it.
-fn guard() -> io::Result<Child> {
-    let mut command = crate::process::command("/bin/sh");
-    command
-        .args(["-c", GUARD, "xfx-guard"])
-        .env_clear()
-        .env("PATH", "/usr/bin:/bin")
-        .current_dir("/")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        command.process_group(0);
-        crate::process::ignoring(&mut command, &GUARD_IGNORES);
-    }
-    crate::process::spawn(&mut command)
-}
-
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
@@ -618,7 +572,7 @@ mod tests {
     #[test]
     fn the_guard_ends_its_group_when_the_pipe_closes_and_not_before() {
         use std::os::unix::process::CommandExt;
-        let mut guard = guard().expect("a guard");
+        let mut guard = crate::process::guard(0).expect("a guard");
         let mut command = crate::process::command("/bin/sh");
         command
             // It ignores what it can, and says when it does.
@@ -632,7 +586,7 @@ mod tests {
             .process_group(guard.id() as i32);
         let mut child = crate::process::spawn(&mut command).expect("a command");
         let mut said = [0; 6];
-        io::Read::read_exact(&mut child.stdout.take().expect("its output"), &mut said)
+        std::io::Read::read_exact(&mut child.stdout.take().expect("its output"), &mut said)
             .expect("it is ready");
 
         // What a terminal or the command itself sends the group is not its end.
@@ -654,8 +608,8 @@ mod tests {
     /// the guard's shell has read a line by then.
     #[test]
     fn a_guard_ignores_what_its_group_is_sent_from_its_first_moment() {
-        for signal in GUARD_IGNORES {
-            let mut guard = guard().expect("a guard");
+        for signal in crate::process::GUARD_IGNORES {
+            let mut guard = crate::process::guard(0).expect("a guard");
             let group = rustix::process::Pid::from_raw(guard.id() as i32).expect("a group");
             // SAFETY: `kill` takes two numbers; the group is this guard's own.
             assert_eq!(

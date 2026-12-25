@@ -372,6 +372,10 @@ pub struct StdioTransport {
     /// Uncollected while it is here: only [`Transport::close`] takes it out,
     /// to collect it. So its id is still its group's.
     child: Arc<Mutex<Option<Child>>>,
+    /// Ends the server's group if xfx dies without [`Transport::close`]: a
+    /// server that does not leave at the end of its input would go on. `None`
+    /// for a server that was gone before it had one.
+    guard: Mutex<Option<Child>>,
     pending: Pending,
     next_id: Arc<AtomicU64>,
     alive: Arc<AtomicBool>,
@@ -466,8 +470,25 @@ impl StdioTransport {
         let stdin = child.stdin.take();
         let stdout = child.stdout.take();
         let stderr_pipe = child.stderr.take();
+        #[cfg(unix)]
+        let guard = match crate::process::guard(child.id() as i32) {
+            Ok(guard) => Some(guard),
+            // No process joins the group of one that has gone already. Why it
+            // went is what is said of it.
+            Err(_) if exit_of(&mut child).is_some() => None,
+            Err(_) => {
+                stop_child(&mut child);
+                if let Some(cleanup) = prepared.cleanup {
+                    cleanup.run();
+                }
+                return Err(McpError::Named("McpSpawnFailed"));
+            }
+        };
+        #[cfg(not(unix))]
+        let guard = None;
         let transport = Self {
             stdin: Arc::new(Input::new(stdin)),
+            guard: Mutex::new(guard),
             child: Arc::new(Mutex::new(Some(child))),
             pending: Arc::new(Mutex::new(HashMap::new())),
             // Ids from 1, as fx's request table issues them
@@ -1239,6 +1260,17 @@ impl Transport for StdioTransport {
         if let Some(mut child) = child {
             stop_child(&mut child);
         }
+        // Killed with its group just now, or by its own id if it left, which
+        // is its own until it is collected here.
+        if let Some(mut guard) = self
+            .guard
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+        {
+            let _ = guard.kill();
+            let _ = guard.wait();
+        }
         if let Some(cleanup) = self
             .docker
             .lock()
@@ -1454,6 +1486,8 @@ enum JobKind {
 
 /// What ends an exchange.
 enum Life {
+    /// Its own end, or `deadline`: a message nobody waits for.
+    Alone { deadline: Instant },
     /// Its caller: the exchange ends -- its connection dropped -- at its
     /// deadline, or as soon as the caller stops waiting for it, whichever
     /// comes first: the caller drops the sender of `stop`. One whose caller
@@ -1463,9 +1497,9 @@ enum Life {
     /// stepExchange(l, .cancel)`, `src/mcp/server.zig:1997-2000@481104fd`);
     /// in one it first posts `notifications/cancelled` through the session
     /// (`post_cancel`, `:1402-1411`) and closes the stream when the session
-    /// ends the request (`deliver`, `:1441-1448`). xfx posts no such cancel
-    /// -- unit MCP-SEAMS's (`docs/parity.md`) -- and drops the connection in
-    /// both eras.
+    /// ends the request (`deliver`, `:1441-1448`). xfx drops the connection in
+    /// both eras, and posts that cancel in the same one
+    /// ([`HttpTransport::tell_given_up`]).
     Caller {
         deadline: Instant,
         stop: tokio::sync::oneshot::Receiver<()>,
@@ -1739,8 +1773,33 @@ impl HttpTransport {
                 HttpReply::Frame(None) => Err(McpError::Named("McpNoResult")),
                 HttpReply::Reply(_) => Err(McpError::Named("McpNoResult")),
             });
+        let given_up = matches!(
+            result,
+            Err(McpError::Named("Cancelled" | "McpRequestTimedOut"))
+        );
+        if given_up && matches!(era, WireEra::Legacy(_)) {
+            self.tell_given_up(id);
+        }
         self.note(&result);
         result
+    }
+
+    /// Tells a 2025 server that nobody waits for request `id` any more. Its
+    /// connection's end does not say so there, and its tool would go on
+    /// (`post_cancel`, `server.zig:1402-1411@481104fd`). Not waited for.
+    fn tell_given_up(&self, id: u64) {
+        let (reply, _) = mpsc::channel();
+        let Ok(slot) = self.admit() else { return };
+        let _ = self.send(HttpJob {
+            body: notification_frame("notifications/cancelled", Some(json!({ "requestId": id }))),
+            id: None,
+            kind: JobKind::Operation(Mirrored::new()),
+            life: Life::Alone {
+                deadline: Instant::now() + NOTIFY_WAIT,
+            },
+            reply,
+            _slot: slot,
+        });
     }
 }
 
@@ -1974,6 +2033,10 @@ async fn run(client: reqwest::Client, target: Arc<HttpTarget>, job: HttpJob) {
                 // connection.
                 _ = &mut stop => {}
             }
+        }
+        Life::Alone { deadline } => {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let _ = tokio::time::timeout(left, &mut work).await;
         }
         Life::Probe { idle_until } => {
             target.probes.fetch_add(1, Ordering::AcqRel);
@@ -3319,6 +3382,24 @@ mod tests {
                 server.steps
             );
         }
+    }
+
+    /// The end of xfx, as a server's guard sees it: its pipe closes, and no code
+    /// of xfx's signals anything.
+    #[cfg(unix)]
+    #[test]
+    fn a_server_that_stays_at_the_end_of_its_input_does_not_outlive_xfx() {
+        let (transport, (leader, grandchild), _dir) = deaf_server(
+            r#"trap '' TERM HUP; sleep 120 & echo "$$ $!" > "$1"; while :; do sleep 1; done"#,
+        );
+        {
+            let mut guard = transport.guard.lock().expect("the guard");
+            drop(guard.as_mut().expect("one started").stdin.take());
+        }
+        assert_exited_uncollected(leader, "the server");
+        assert_gone(grandchild, "what the server started");
+        transport.close();
+        assert_gone(leader, "the server");
     }
 
     #[cfg(unix)]

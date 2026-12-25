@@ -340,3 +340,55 @@ Each closes on a fx↔xfx capture pair at 120×40 and 80×24 plus xfx tests; sha
 ### Round section (as it was in loop.md)
 
 - Receipt at `b8ab40e4` (before C4n): SM1 1091/1091; sweep 676/917, 0 failed/timeout. Three snaps unresolved that the r2 floor had identical (`notice-midstream/version`, `streaming/mid` mid-stream token counts; `workspace-index/at-plan` attribute-only) — re-run 3× on the preliminary binary `62146228` (where the full run had them identical): 5/8, 8/8, 7/8 with the same snaps → capture nondeterminism (cause `stream-position`, kind c), not a regression.
+
+## R47 — closed 2026-12-25
+
+The rows that were still open when Phase 4's work had gone on in the parity program, Phase 5, Phase 6 and 1.0. Each was
+read against the code at `3e5226e14`; what was missing is V1-CARRY in [the 1.0 record](../v1/loop.done.md).
+
+### Closed rows
+
+| ID | Status | Scope | End |
+|---|---|---|---|
+| SWEEP | ✅ | sweep tooling landed (batch 25) | Superseded by the sweeps against fx v0.0.21 ([receipt](../v1/receipts/ledger/README.md)). Of the allowlist screens one row is left there, in `allowlist2`, with its cause |
+| P2-RECEIPT | ✅ | local receipt ✓ at `39546271` (gates, SM1 1091/1091, sweep 678/917 no regression, seam review MUST none, frames, COMPAT, RED/GREEN, public scan) | Merged as #29 |
+| SHIP | ✅ | PR → `main` → preview + tap → real-profile run (sessions backed up | On `main` and in every preview since; 0.3.0 is out |
+| C7-r2 | ✅ | `help_entry` on every row, `/help` search as fx | `every_help_entry_names_only_forms_its_command_answers`; the search is `src/tui/help_menu.rs` |
+| D4e | ⚫ | collapse off/on re-projects the visible screen as fx | Opening is built. Closing keeps the rows on the screen: `ssot.md` |
+| X1-r2 | ✅ | paste under key-swallowing menus | `a_paste_over_a_panel_is_refused_and_says_so`; `a_draft_is_bounded_by_what_it_encodes_to_rather_than_by_what_it_holds` |
+| P1-r3r4 | ⚫ | `! auth:`/`✗ auth:` | [09](../09-v1-scope.md), left out |
+| S1-vis | ⚫ | the `skill` tool's context notices | [09](../09-v1-scope.md), left out |
+| C8 | ⚫ | `/shell reload` | [09](../09-v1-scope.md), left out |
+| K-resize | ✅ | a settled resize resets and replays the kept document at the new width as fx (1 MiB log) | V1-LONGTURN |
+| K-jobctl | ⚫ | Ctrl-Z suspends as fx (byte 26, restore, raise | [09](../09-v1-scope.md), left out |
+| K-recover | ✅ | a cut stream or refused connection recovers as fx (`decide` port | V1-RETRY |
+| K-mcpwords | ✅ | a connecting server shows `Reloading` (fx `Connecting`) | In the words of fx v0.0.21: `src/mcp/command.rs`, `src/tui/mcp_menu/tests.rs` |
+| SEC-SHOULD | ✅ | the security reviewers' after-merge items | Each item in the table below |
+| SWEEP-DEFECTS | ✅ | sweep r2 class (d) | The activity-row gap is fixed. Sound `max` is left out in [09](../09-v1-scope.md). Tool-schema, session-record, provider label, `/stats` and the approval scroll are kept differences in `docs/parity.md` |
+| PARITY-MCP-VARS | ✅ | `${}` vs fx after SEC-C2c (invalid names and unclosed `${` now refused as fx) | The default, the fields and the 1 MiB cap are as in fx. `ask --resume` keeps the provider (V1-CARRY). The typed approve is a kept difference in `docs/parity.md` |
+| DOCS | ✅ | README counts, parity header counts and pin, `03-tui-port.md`, `06-qa-harness.md`, `UPSTREAM.md`, D4d receipt stale lines | README and the ledger were current; `UPSTREAM.md` is with V1-CARRY; 03 and 06 change with the release |
+| G-copy-flake | ✅ | `tui::copy::tests::an_ending_session_lets_a_copy_that_answers_land` fails at load ≥ 60 (5/7, T9) | Not seen in twelve suites piled up on one machine |
+| G-caret | ⚫ | the hardware cursor stays visible under the reversed caret (F3) | [09](../09-v1-scope.md), left out |
+| G-decisions | ✅ | user decisions | Codex and Grok sign-in, MCP sign-in and other agents' skill folders: [09](../09-v1-scope.md). Network skill install: `src/skills/install.rs`. Reasoning notice: `ssot.md`. OSC 8 schemes: `src/tui/hyperlink.rs`. The "always" scope: 09, decision gates. The image route: a kept difference in `docs/parity.md`. A question past 4,096 bytes is asked (V1-CARRY) |
+
+### SEC-SHOULD, item by item
+
+| Item | End |
+|---|---|
+| Allowlist silence | Fixed: `src/config.rs`, `tests/cli.rs` |
+| Grant-key hashing | V1-CARRY: a key too long for a rule matches none |
+| MCP grants by server and tool | Fixed within a session: `a_name_the_session_gave_one_tool_is_never_anothers_after_a_change`. Across a resume, left out in 09 |
+| Checker C1, refusal tests, title cap | Left out in 09 |
+| `terminal_safe` | `every_name_target_error_and_tool_is_spelled_and_a_name_stops_at_its_equals_sign` |
+| `fail()` | `a_refusal_that_quotes_a_session_file_says_it_without_its_control_characters` |
+| Launches at shutdown | `a_stop_waits_for_a_try_held_before_its_hand_over_which_then_closes_its_own_process` |
+| Group signals before the collection | `every_signal_reaches_the_group_before_its_leader_is_collected` |
+| HTTP MCP cancellation | V1-CARRY: `a_2025_server_is_told_which_call_nobody_waits_for_any_more` |
+| Cleanup at a death by signal | V1-CARRY: `a_server_that_outstays_its_input_ends_when_xfx_is_killed` |
+| Shared skill roots | V1-CARRY: `a_strangers_skills_are_read_inside_the_workspace_and_not_above_it`, and the same for `AGENTS.md` |
+| `osascript` limit | `a_tool_that_never_gives_the_image_is_killed_at_the_deadline_or_when_given_up` |
+| Bill lookup | Removed; `tests/ledger_compat.rs` |
+| Title model | `docs/parity.md` |
+| Embedded `.git` (round 5) | V1-CARRY: `a_repository_inside_the_work_tree_runs_nothing_of_its_own_either` |
+| `GIT_OBJECT_DIRECTORY`, images without `/proc` (rounds 3 and 6) | Left out in 09 |
+| Other rounds | Tests and wording. Most concern a trust prompt that is gone |

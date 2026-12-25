@@ -8492,6 +8492,38 @@ fn a_refusal_in_the_band_leaves_the_file_alone() {
     assert_eq!(session.leave().code(), Some(0));
 }
 
+/// What a case that puts a prompt behind a running turn starts from: `script`
+/// with its first reply held until the returned flag is set, and a model that
+/// takes the image [`queue_behind_the_turn`] sends.
+fn held_for_a_prompt_behind_it(
+    mut script: Vec<support::fake_gateway::Reply>,
+) -> (FakeGateway, std::sync::Arc<std::sync::atomic::AtomicBool>) {
+    let (first, release) = support::fake_gateway::Reply::held(script.remove(0));
+    script.insert(0, first);
+    let gateway = FakeGateway::start(script).with_catalog(catalog_tagging(&[
+        "tool-use",
+        "vision",
+        "file-input",
+    ]));
+    (gateway, release)
+}
+
+/// Sends `text` behind the turn that runs, and waits until it is shown waiting.
+///
+/// **With an image**, because that is what makes it wait whenever it is sent. A
+/// plain prompt waits only while the turn has not opened yet; from then on it
+/// is a steer, which the turn takes with its next tool's results. Typed right
+/// behind the first prompt, it was one or the other as the threads ran, and on
+/// a loaded runner nothing was waiting when the question came up.
+fn queue_behind_the_turn(session: &Session, sandbox: &Sandbox, text: &str) {
+    std::fs::write(sandbox.workspace.join("shot.png"), SHOT_PNG).expect("shot.png");
+    session.wait_for("state=working");
+    session.type_bytes(b"/image shot.png\r");
+    session.wait_for("attached image: shot.png");
+    session.type_bytes(format!(" {text}\r").as_bytes());
+    session.wait_for(&format!("\u{250b} [Image 1] {text}"));
+}
+
 #[test]
 fn an_answer_lands_even_with_a_prompt_already_queued() {
     // Scenario 10b: the answer travels on `TurnControl`, which is unbounded and
@@ -8502,19 +8534,23 @@ fn an_answer_lands_even_with_a_prompt_already_queued() {
     // panel takes the focus when it does -- which is the other half of the same
     // design, and the reason a `1` typed at a panel is an answer rather than a
     // character in the composer.
-    let gateway = FakeGateway::start(support::sandbox::edit_then_finish());
+    let mut script = support::sandbox::edit_then_finish();
+    script.push(support::fake_gateway::Reply::Sse(
+        support::fake_gateway::content_only(&["THE-QUEUED-ONE-RAN"]),
+    ));
+    let (gateway, release) = held_for_a_prompt_behind_it(script);
     let sandbox = Sandbox::new();
     let notes = support::sandbox::with_notes(&sandbox);
     let pty = Pty::open();
     pty.resize(24, 80);
     let mut command = tui_with(&sandbox, &gateway);
+    command.env("XFX_MODEL", "fake/model-a");
     command.env("XFX_PERMISSION_MODE", "ask");
     let mut session = Session::spawn_without_taking_the_terminal(&pty, command);
     session.wait_for(READY);
     session.type_bytes(b"edit the notes\r");
-    session.type_bytes(b"queued while deciding\r");
-    // (Claim changed: the hint row no longer says `queued 1` -- upstream's has
-    // no queue segment -- so the case no longer waits for it.)
+    queue_behind_the_turn(&session, &sandbox, "queued while deciding");
+    release.store(true, std::sync::atomic::Ordering::SeqCst);
     session.wait_for(PERMISSION_TITLE);
 
     session.type_bytes(b"1");
@@ -8523,9 +8559,9 @@ fn an_answer_lands_even_with_a_prompt_already_queued() {
         std::fs::read_to_string(&notes).expect("read back"),
         "beta\n"
     );
-
-    session.type_bytes(&[0x03, 0x03]);
-    assert_eq!(session.wait_exit().code(), Some(130));
+    // And what waited behind it runs next, on its own.
+    session.wait_for_answer("THE-QUEUED-ONE-RAN");
+    assert_eq!(session.leave().code(), Some(0));
 }
 
 #[test]
@@ -8680,19 +8716,21 @@ fn escape_at_a_question_denies_the_call_stops_the_turn_and_drops_the_queue() {
             support::fake_gateway::content_only(&["AFTER-THE-INTERRUPT"]),
         ));
     }
-    let gateway = FakeGateway::start(script);
+    let (gateway, release) = held_for_a_prompt_behind_it(script);
     let sandbox = Sandbox::new();
     let notes = support::sandbox::with_notes(&sandbox);
     let pty = Pty::open();
     pty.resize(24, 80);
     let mut command = tui_with(&sandbox, &gateway);
+    command.env("XFX_MODEL", "fake/model-a");
     command.env("XFX_PERMISSION_MODE", "ask");
     let mut session = Session::spawn_without_taking_the_terminal(&pty, command);
     session.wait_for(READY);
     session.type_bytes(b"edit the notes\r");
     // Queued before the question appears, because the panel takes the focus
     // when it does.
-    session.type_bytes(b"queued while deciding\r");
+    queue_behind_the_turn(&session, &sandbox, "queued while deciding");
+    release.store(true, std::sync::atomic::Ordering::SeqCst);
     session.wait_for(PERMISSION_TITLE);
 
     // A lone ESC: the decoder settles it as Escape once nothing follows it.
@@ -12333,6 +12371,34 @@ fn a_session_that_switched_provider_resumes_on_the_provider_it_recorded_whatever
         .filter(|provider| !provider.is_null())
         .collect();
     assert_eq!(switches, [Value::from("llmux")], "{switches:?}");
+}
+
+#[test]
+fn ask_goes_on_with_the_provider_the_session_recorded_and_says_so() {
+    // What the session holds was said to llmux. The profile is back on the
+    // Gateway, and `ask --resume` sent all of it there without a word.
+    let gateway = FakeGateway::start(vec![support::fake_gateway::Reply::Sse(
+        support::fake_gateway::content_only(&["MARKER-GATEWAY-FIRST"]),
+    )]);
+    let daemon = llmux_replies_for_the_switched_session(vec![support::fake_gateway::Reply::Sse(
+        support::fake_llmux::anthropic_answer(&["MARKER-DAEMON-RESUMED"]),
+    )]);
+    let sandbox = Sandbox::new();
+    let (id, llmux_model) = a_session_switched_to_llmux(&sandbox, &gateway, &daemon);
+    let mut command = sandbox.command_with_both(&gateway, &daemon);
+    command.args(["ask", "--resume-id", &id, "third question"]);
+    let ran = xfx::process::output(&mut command).expect("xfx ran");
+    let said = String::from_utf8_lossy(&ran.stdout);
+    let noted = String::from_utf8_lossy(&ran.stderr);
+    assert!(said.contains("MARKER-DAEMON-RESUMED"), "{said}{noted}");
+    assert!(
+        noted.contains("this session continues on llmux, the provider it was recorded on"),
+        "{noted}"
+    );
+    assert_eq!(gateway.request_count(), 1, "the Gateway was asked");
+    let asked = daemon.message_requests();
+    let body: Value = serde_json::from_str(&asked[2].body).expect("a json body");
+    assert_eq!(body["model"], llmux_model);
 }
 
 #[test]

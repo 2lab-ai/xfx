@@ -1234,7 +1234,7 @@ impl CommandPlan {
             CommandEffect::DirectReadOnly { argv }
                 if argv.first().map(String::as_str) == Some("git") =>
             {
-                if super::git_attributes::driver_hold(&resolved_cwd).is_some() {
+                if super::git_attributes::driver_hold(&resolved_cwd, &git_environment()).is_some() {
                     CommandEffect::Denied(DeniedEffect::RepositoryAttributes)
                 } else if super::gitconfig::configured_hooks(&resolved_cwd, &git_environment())
                     .unwrap_or(true)
@@ -1406,6 +1406,9 @@ impl PreparedCommand {
 ///   auto at all ([`super::git_attributes`]).
 /// - `log.showSignature` makes `log` and `show` run `gpg.program` on every
 ///   signed commit.
+/// - `diff.submodule=short` names a submodule's commits and does not run
+///   `git diff` in it, which would run the `diff.external` configured there
+///   whatever [`GIT_DIFF_SAFETY`] says here.
 /// - `core.hooksPath=/dev/null` leaves no hook file to run: `git diff` and
 ///   `git describe --dirty` write the index even with optional locks off, and
 ///   a `post-index-change` hook in `.git/hooks` runs on that write (measured
@@ -1437,6 +1440,8 @@ const GIT_CONFIG_OVERRIDES: &[&str] = &[
     "core.attributesFile=/dev/null",
     "-c",
     "log.showSignature=false",
+    "-c",
+    "diff.submodule=short",
     "-c",
     "core.hooksPath=/dev/null",
     "--attr-source=4b825dc642cb6eb9a060e54bf8d69288fbee4904",
@@ -2901,6 +2906,71 @@ mod tests {
     }
 
     #[test]
+    fn a_repository_inside_the_work_tree_runs_nothing_of_its_own_either() {
+        // It is in the index and in no `modules/`, as `git add` of a checked
+        // out repository leaves it and as an unpacked archive can carry it.
+        // Git goes into it on `status`, by its attributes, and on a `diff`
+        // that shows submodules whole, by its `diff.external`. Its hooks run
+        // for a git of its own and not for one that comes from outside.
+        let fixture = GitFixture::new();
+        let words = |line: &str| -> Vec<String> { line.split(' ').map(str::to_string).collect() };
+        let run = |line: &str| {
+            let status = fixture.run(&words(line));
+            assert!(status.success(), "{line}: {status}");
+        };
+        const AS: &str = "-c user.email=a@b -c user.name=a";
+        run("git init -q sub");
+        let sub = fixture.repo().join("sub");
+        std::fs::write(sub.join("s.txt"), "s\n").expect("a file");
+        run("git -C sub add s.txt");
+        run(&format!("git -C sub {AS} commit -q -m s"));
+        run("git add sub");
+        run(&format!("git {AS} commit -q -m sub"));
+        run(&format!("git -C sub {AS} commit -q --allow-empty -m later"));
+        run("git config diff.submodule diff");
+        let ran = fixture.home.join("SUB-RAN");
+        let runs = format!("touch {}; cat", ran.display());
+        let config = sub.join(".git/config");
+        let text = std::fs::read_to_string(&config).expect("config");
+        let armed = format!(
+            "{text}[filter \"y\"]\n\tclean = \"{runs}\"\n[diff]\n\texternal = \"{runs}\"\n\
+             [hook \"h\"]\n\tcommand = \"{runs}\"\n\tevent = post-index-change\n"
+        );
+        std::fs::write(&config, armed).expect("config");
+        // As long as it was, so that only its content says it changed.
+        std::fs::write(sub.join("s.txt"), "t\n").expect("a change");
+
+        run("git diff --no-ext-diff");
+        assert!(ran.exists(), "the control did not run the nested diff");
+        std::fs::remove_file(&ran).expect("again");
+        for line in [
+            "git diff",
+            "git log --stat",
+            "git show",
+            "git status",
+            "git describe --always --dirty",
+        ] {
+            let plan = fixture.plan(line);
+            let direct = matches!(plan.route(), CommandRoute::Direct { .. });
+            assert!(direct, "{line} is one auto runs");
+            assert!(fixture.run_plan(&plan).success(), "{line}");
+            assert!(!ran.exists(), "{line} ran something of the nested one's");
+        }
+
+        // An attribute the nested repository keeps for itself: asked about.
+        std::fs::write(sub.join(".git/info/attributes"), "* filter=y\n").expect("attributes");
+        run("git status --short");
+        assert!(ran.exists(), "the control did not run the nested filter");
+        for line in ["git status --short", "git diff"] {
+            assert_eq!(
+                fixture.plan(line).effect(),
+                &CommandEffect::Denied(DeniedEffect::RepositoryAttributes),
+                "{line}"
+            );
+        }
+    }
+
+    #[test]
     fn a_git_that_does_not_know_an_option_it_is_given_runs_nothing() {
         // Git older than 2.40 has no `--attr-source`. What it does with a
         // global option it does not know is what any git does: refuse it and
@@ -3025,6 +3095,8 @@ mod tests {
             "core.attributesFile=/dev/null",
             "-c",
             "log.showSignature=false",
+            "-c",
+            "diff.submodule=short",
             "-c",
             "core.hooksPath=/dev/null",
             "--attr-source=4b825dc642cb6eb9a060e54bf8d69288fbee4904",

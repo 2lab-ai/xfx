@@ -196,6 +196,50 @@ fn a_profile_server_is_ready_in_the_menu_and_its_tool_runs_once_a_search_selects
 }
 
 #[test]
+fn a_server_that_outstays_its_input_ends_when_xfx_is_killed() {
+    // Nothing of xfx's runs after `kill -9`, and the end of its input is all a
+    // server is left with. This one goes on after it, with a child of its own.
+    let sandbox = Sandbox::new();
+    let pids = sandbox.home.join("pids");
+    let stays = r#"trap '' TERM HUP; sleep 600 & echo "$$ $!" > "$2"; /bin/sh "$1"; while :; do sleep 1; done"#;
+    profile(
+        &sandbox,
+        &json!({"mcp": {"fixture": {"type": "local", "command": ["/bin/sh", "-c", stays, "sh", fixture(), pids]}}}),
+        &json!({}),
+    );
+    let gateway = FakeGateway::start(vec![]);
+    let pty = Pty::open();
+    pty.resize(40, 120);
+    let mut session = Session::spawn_without_taking_the_terminal(&pty, tui(&sandbox, &gateway));
+    session.wait_for(READY);
+    wait_until_ready_in_the_menu(&mut session);
+    let started: Vec<_> = std::fs::read_to_string(&pids)
+        .expect("the server says who it is")
+        .split_whitespace()
+        .map(|id| rustix::process::Pid::from_raw(id.parse().expect("an id")).expect("a process"))
+        .collect();
+    assert_eq!(started.len(), 2);
+
+    session.signal(rustix::process::Signal::KILL);
+    session.wait_exit();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let left = loop {
+        let left: Vec<_> = started
+            .iter()
+            .filter(|pid| rustix::process::test_kill_process(**pid).is_ok())
+            .collect();
+        if left.is_empty() || std::time::Instant::now() > deadline {
+            break left;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    };
+    for pid in &left {
+        let _ = rustix::process::kill_process(**pid, rustix::process::Signal::KILL);
+    }
+    assert!(left.is_empty(), "the server outlived xfx: {left:?}");
+}
+
+#[test]
 fn a_tool_the_model_calls_by_name_runs_without_a_search_and_its_count_is_known_next_turn() {
     // fx v0.0.16 (`0fb5cb8e`, `p5-mcp-direct`): a live tool called with no
     // search or selection is selected then, judged as any MCP call -- here a

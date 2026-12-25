@@ -100,6 +100,15 @@ impl RuleKey {
         Some(Self { kind, canonical }).filter(Self::fits)
     }
 
+    /// The key of an action, however long it is. No rule is kept under one past
+    /// [`Self::fits`], so the action is judged by the rules there are, and as if
+    /// there were none when none is about it. One can be: a deny is kept for a
+    /// command whatever shell runs it, under a key without the shell's name
+    /// ([`Self::kept_for`]).
+    pub fn of(kind: KeyKind, canonical: Vec<u8>) -> Self {
+        Self { kind, canonical }
+    }
+
     /// Whether a rule can be kept under this key.
     pub fn fits(&self) -> bool {
         !self.canonical.is_empty() && self.canonical.len() <= MAX_IDENTITY_BYTES
@@ -108,8 +117,7 @@ impl RuleKey {
     /// A command's key (`commandKeyV2`, `:197-215`): the command, the
     /// directory it runs in, how it runs, and the platform.
     ///
-    /// However long it is: a key past [`Self::fits`] is one no rule is kept
-    /// under, so it matches none, and the command is asked about.
+    /// However long it is, as [`Self::of`].
     pub fn command(command: &str, cwd: &Path, target_os: &str) -> Self {
         let mut canonical = Vec::new();
         field(&mut canonical, COMMAND);

@@ -44,6 +44,7 @@ None of the rows marked *new* was in the PRD. Real use and the audits found them
 | V1-MCP | A4-4, SH-RT1, v21 | Connecting, failing and left-out servers say so. Outside edits of the file are picked up. |
 | V1-GUARD | v21 | In full access the file tools reach the paths the terminal already reaches, as in fx. Changing permission or MCP settings with one of them asks, even there. More secret forms are masked. |
 | V1-AUTO | V1-GUARD | `auto`, the default, asks about what it does not admit by itself where a person can answer, and refuses only with nobody there. It refused in both cases, so a goal in the default mode could not run its tests. It admits nothing new by itself. |
+| V1-CARRY | Phase 4 | The rows Phase 4 left open were checked one by one against the code. What was missing is built: a call too long for a kept rule is judged as if there were none, `ask --resume` keeps the session's provider, a stranger's `AGENTS.md` and skills above the folder are not read, an MCP server does not outlive xfx and is told of a call given up, and `auto`'s git runs nothing a nested repository configures. |
 | V1-ISSUES | issues | #6, #14, #16 and #27 closed by code. #12, #13 and #15 already hold. #25 and #26 closed with the measured bound. |
 
 ## Built: the screen follows fx v0.0.21
@@ -88,6 +89,10 @@ None of the rows marked *new* was in the PRD. Real use and the audits found them
 | T3-10 OSC 9;4 and OSC 7577 | (3) Signals for other programs. The screen is the same. |
 | C8 `/shell reload`, K-jobctl, P1 held prompt, S1 usage words | (1) A new command shell reads the files again. The held prompt concerns a key that llmux does not use. |
 | Codex, Grok, Google and Vercel sign-in (`/login`, `/logout`), Token Pass, updater | (1) llmux holds the accounts and Homebrew updates xfx. |
+| MCP server sign-in (`/mcp login`) | (2) It opens a browser and keeps a token. A server's token goes in its entry, from a variable. `/mcp login` makes fx's checks and says that it cannot sign in. |
+| MCP on 2026-07-28: `subscriptions/listen`, `input_required` rounds. MCP over HTTP: a server's own request on a call's stream, a place freed at the cancel | (3) No server in use asks for them. Such a call fails with the reason, and the lists are read again on `/mcp`. |
+| A resumed session's "always" for an MCP tool names the tool, not its server | (3) It needs a server renamed so that both names spell the same, by the person who gave the answer. A project's new server waits for approval in any case. |
+| Phase 4 security notes: C1 controls in the screen checker, a test for each of its four refusals, a hidden hardware cursor, a title limit of 128 bytes, `GIT_OBJECT_DIRECTORY`, images without `/proc` | (3) The checker is the second line, and text is made safe before it. The cursor and the title are looks: xfx's limit is 240 bytes. xfx's own git never has the variable. An image that cannot be judged stays text and is not sent. |
 | `/feedback` | (1) It opens the form of fx's own project. xfx has its issue page. |
 | `/settings`: `Message background`, `Rex session names`, and `max` for the sound | (3) The first is off until someone turns it on. The second names the tab of a terminal of Vercel's. `max` adds chimes, and xfx has the terminal's bell. |
 | v0.0.21: skills only from `.fx/skills` and `.agents/skills` | Not adopted, for the same end by another way: xfx reads `.xfx/skills`, `skills/` and `~/.xfx/skills`, and no other agent's folder. |

@@ -333,6 +333,53 @@ pub(crate) fn ignoring(command: &mut Command, signals: &'static [libc::c_int]) {
     }
 }
 
+/// What a terminal, a `kill 0` in the command or a stop sends the group, and the
+/// guard ignores: from before its `exec`, because the command starts next and a
+/// `trap` is not there until the shell has read it.
+#[cfg(unix)]
+pub(crate) const GUARD_IGNORES: [libc::c_int; 11] = [
+    libc::SIGHUP,
+    libc::SIGINT,
+    libc::SIGQUIT,
+    libc::SIGTERM,
+    libc::SIGTSTP,
+    libc::SIGTTIN,
+    libc::SIGTTOU,
+    libc::SIGPIPE,
+    libc::SIGALRM,
+    libc::SIGUSR1,
+    libc::SIGUSR2,
+];
+
+/// What the guard runs. It waits for the end of its input, which is xfx's: the
+/// command is asked to stop, and killed a second later with whatever it
+/// started. The guard is in the group and goes with it.
+const GUARD: &str = "read -r _; kill -TERM 0; sleep 1; kill -KILL 0";
+
+/// Starts a guard, which ends its process group when xfx is gone, whatever ended
+/// xfx: its input is a pipe whose other end only xfx holds, and `Child` keeps
+/// that end open. Nothing of xfx's environment reaches it. It leads a group of
+/// its own when `group` is 0, and joins `group` otherwise, whose leader is a
+/// child xfx has not collected.
+pub(crate) fn guard(group: i32) -> io::Result<Child> {
+    let mut command = command("/bin/sh");
+    command
+        .args(["-c", GUARD, "xfx-guard"])
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .current_dir("/")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(group);
+        ignoring(&mut command, &GUARD_IGNORES);
+    }
+    spawn(&mut command)
+}
+
 /// Puts `SIGCHLD` back to its default, whatever xfx was started with.
 ///
 /// Run first in `main`. An ignored `SIGCHLD` -- which, unlike the ignores the

@@ -2029,6 +2029,15 @@ fn the_model_is_told_which_calls_of_a_turn_its_process_left_may_have_run() {
     }
     drop(session);
 
+    // With nobody to ask, the turn is left as it was: what it asked can still
+    // be answered where a person is.
+    let log = sandbox.sessions_dir().join("crashed").join(EVENTS_FILE);
+    let found = fs::read(&log).expect("the log");
+    let run = sandbox.run(&["ask", "--resume", "crashed", "what happened"], &[]);
+    assert_ne!(run.code, Some(0), "{}", run.stdout);
+    let after = fs::read(&log).expect("the log");
+    assert!(after == found, "{}", String::from_utf8_lossy(&after));
+
     let url = gateway.chat_url();
     let run = sandbox.run(
         &["ask", "--resume", "crashed", "what happened"],

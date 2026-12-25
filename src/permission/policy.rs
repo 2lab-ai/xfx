@@ -390,7 +390,8 @@ impl<'a> ProposedAction<'a> {
     /// key of the call's name, its arguments and its targets
     /// (`permissionStateKeyForCall`, `:2219-2235`), in xfx's encoding of the
     /// same facts. Nothing in it is a pattern: a rule made from one action
-    /// matches that action and no other.
+    /// matches that action and no other, and one about an action too long to
+    /// keep a rule about there is none.
     pub fn state_key(&self) -> Option<super::session_rules::RuleKey> {
         use super::session_rules::{field, os_bytes, target_os, KeyKind, RuleKey};
         match self {
@@ -405,7 +406,7 @@ impl<'a> ProposedAction<'a> {
                 let (mut canonical, target) = plan.key_ends();
                 field(&mut canonical, &plan.binding);
                 canonical.extend(target);
-                RuleKey::new(KeyKind::StructuredTool, canonical)
+                Some(RuleKey::of(KeyKind::StructuredTool, canonical))
             }
             Self::Mcp(plan) => {
                 let mut canonical = Vec::new();
@@ -413,7 +414,7 @@ impl<'a> ProposedAction<'a> {
                 field(&mut canonical, plan.server.as_bytes());
                 field(&mut canonical, plan.alias.as_bytes());
                 field(&mut canonical, plan.key.as_bytes());
-                RuleKey::new(KeyKind::StructuredTool, canonical)
+                Some(RuleKey::of(KeyKind::StructuredTool, canonical))
             }
             Self::Tool(plan) => {
                 let mut canonical = Vec::new();
@@ -423,7 +424,7 @@ impl<'a> ProposedAction<'a> {
                 for target in &plan.targets {
                     field(&mut canonical, target.as_bytes());
                 }
-                RuleKey::new(KeyKind::StructuredTool, canonical)
+                Some(RuleKey::of(KeyKind::StructuredTool, canonical))
             }
             Self::Mutation(plan) => {
                 let binding = plan.state_binding()?;
@@ -446,7 +447,7 @@ impl<'a> ProposedAction<'a> {
                 for target in targets {
                     field(&mut canonical, target);
                 }
-                RuleKey::new(KeyKind::FileMutation, canonical)
+                Some(RuleKey::of(KeyKind::FileMutation, canonical))
             }
         }
     }
@@ -2755,6 +2756,10 @@ mod tests {
         );
         assert!(first.is_some() && second.is_some());
         assert_ne!(first, second);
+        // Past that bound too there is a key, which no rule is kept under.
+        let longest = "x".repeat(5000);
+        let key = ProposedAction::Tool(&tool_call("ask_user_question", "q", &longest)).state_key();
+        assert!(key.is_some_and(|key| !key.fits()));
     }
 
     #[test]

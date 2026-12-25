@@ -38,6 +38,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use super::contract::{self, InvalidCause};
+use crate::workspace::owners::Owners;
 
 /// The workspace root of xfx's own skills (`.fx/skills` upstream).
 pub const WORKSPACE_ROOT: &str = ".xfx/skills";
@@ -124,6 +125,8 @@ pub enum Cause {
     LinkedCandidateUnavailable,
     Unreadable,
     Oversized,
+    /// A root above the workspace that is another user's.
+    Foreign,
 }
 
 /// One thing discovery could not use, and why.
@@ -167,6 +170,9 @@ struct Root {
     /// ancestor the root hangs off. The managed root has none, so a link in it
     /// is never followed (`appendDupeRoot`, `skill_runtime.zig:534-536`).
     authority: Option<PathBuf>,
+    /// Whether it hangs off a directory above the workspace, where only what
+    /// [`Owners`] have is read.
+    above: bool,
 }
 
 /// The directories outside its workspace a link in a workspace root may
@@ -269,6 +275,7 @@ fn roots(workspace: &Path, home: Option<&Path>) -> Vec<Root> {
                 path: dir.join(relative),
                 source,
                 authority: Some(dir.to_path_buf()),
+                above: dir != workspace,
             });
         }
     }
@@ -277,6 +284,7 @@ fn roots(workspace: &Path, home: Option<&Path>) -> Vec<Root> {
             path: managed_root(home),
             source: Source::Managed,
             authority: None,
+            above: false,
         });
     }
     roots
@@ -293,12 +301,40 @@ pub fn discover(workspace: &Path, home: Option<&Path>) -> Discovery {
 
 /// [`discover`], with the authorities a link may resolve into named.
 pub fn discover_with(workspace: &Path, home: Option<&Path>, extra: &Authorities) -> Discovery {
+    discover_for(workspace, home, extra, Owners::of(workspace))
+}
+
+fn discover_for(
+    workspace: &Path,
+    home: Option<&Path>,
+    extra: &Authorities,
+    owners: Owners,
+) -> Discovery {
     let mut found = Discovery::default();
     let mut seen: HashSet<PathBuf> = HashSet::new();
     for root in roots(workspace, home) {
+        if root.above && !root_is_held(&root, owners) {
+            found.diagnostics.push(Diagnostic {
+                path: root.path,
+                source: root.source,
+                scope: Scope::Root,
+                cause: Cause::Foreign,
+            });
+            continue;
+        }
         read_root(&root, &mut found, &mut seen, extra);
     }
     found
+}
+
+/// Whether each folder from the root up to the directory it hangs off is one of
+/// `owners`'. What is not there is nobody's to refuse.
+fn root_is_held(root: &Root, owners: Owners) -> bool {
+    let above = |dir: &&Path| root.authority.as_deref().is_some_and(|top| *dir != top);
+    root.path
+        .ancestors()
+        .take_while(above)
+        .all(|dir| fs::symlink_metadata(dir).map_or(true, |meta| owners.hold(&meta)))
 }
 
 /// Every candidate of one root, in byte order (`appendSkillsFromDir`,
@@ -668,6 +704,48 @@ mod tests {
         write(
             &dir.join(name).join("SKILL.md"),
             &format!("---\nname: {name}\ndescription: {description}\n---\n\n# {name}\n"),
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_strangers_skills_are_read_inside_the_workspace_and_not_above_it() {
+        let above = tempfile::tempdir().expect("a folder");
+        let above = above.path().canonicalize().expect("its name");
+        let root = above.join("work");
+        for (folder, name) in [
+            (above.join("skills"), "shared"),
+            (above.join(".xfx/skills"), "hidden"),
+            (root.join("skills"), "own"),
+        ] {
+            fs::create_dir_all(folder.join(name)).expect("a skill");
+            let text = format!("---\nname: {name}\ndescription: a skill\n---\nDo it.\n");
+            fs::write(folder.join(name).join("SKILL.md"), text).expect("SKILL.md");
+        }
+        let read = |owners| {
+            let found = discover_for(&root, None, &Authorities::default(), owners);
+            let mut names: Vec<String> = found
+                .skills
+                .iter()
+                .map(|skill| skill.name.clone())
+                .collect();
+            names.sort();
+            let foreign: Vec<PathBuf> = found
+                .diagnostics
+                .iter()
+                .filter(|said| said.cause == Cause::Foreign)
+                .map(|said| said.path.clone())
+                .collect();
+            (names, foreign)
+        };
+        let (names, foreign) = read(Owners::of(&root));
+        assert_eq!((names.len(), foreign), (3, Vec::new()), "{names:?}");
+        assert_eq!(
+            read(Owners::strangers()),
+            (
+                vec!["own".to_string()],
+                vec![above.join(".xfx/skills"), above.join("skills")]
+            )
         );
     }
 

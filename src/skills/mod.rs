@@ -52,6 +52,9 @@ pub fn diagnostic_summary(diagnostics: &[Diagnostic]) -> String {
         }
         let path = bounded_path(&diagnostic.path);
         match diagnostic.scope {
+            Scope::Root if diagnostic.cause == Cause::Foreign => out.push_str(&format!(
+                "root \"{path}\" was skipped because it belongs to another user; copy the skills you want into this workspace or your own profile, then reload skills"
+            )),
             Scope::Root => out.push_str(&format!(
                 "inventory incomplete because root \"{path}\" could not be read, so an unknown number of skills may be missing; fix access to the root and reload skills"
             )),
@@ -63,7 +66,7 @@ pub fn diagnostic_summary(diagnostics: &[Diagnostic]) -> String {
                         cause.tag()
                     ),
                     Cause::LinkedCandidateUnavailable => "its linked skill directory could not be resolved to an authorized readable directory; repair or remove the link, or authorize its external location, then reload skills".to_string(),
-                    Cause::Unreadable => "SKILL.md is unreadable or not a regular file; fix the file type or access, then reload skills".to_string(),
+                    Cause::Unreadable | Cause::Foreign => "SKILL.md is unreadable or not a regular file; fix the file type or access, then reload skills".to_string(),
                     Cause::Oversized => format!(
                         "its frontmatter exceeds the supported {}-byte metadata header; shorten the name/description header, then reload skills",
                         contract::MAX_FRONTMATTER_BYTES
