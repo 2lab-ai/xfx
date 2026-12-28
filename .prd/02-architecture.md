@@ -1,6 +1,6 @@
 # xfx — Architecture
 
-Status: in-progress
+Status: shipped — v1.0.0
 
 ## 1.0 boundaries
 

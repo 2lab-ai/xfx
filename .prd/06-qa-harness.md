@@ -1,20 +1,19 @@
 # xfx — TUI QA harness
 
-Status: in-progress
+Status: shipped — v1.0.0
 
-## Active checks · 2026-12-21
+## Active checks at v1.0.0 · 2026-12-28
 
-[BUNDLE] At `ddc0b7c3` use `scripts/smoke.sh` for CLI and line-shell behavior and
-`scripts/smoke-tui.sh` for terminal scenarios including fault injection. The paired sweep
-checks the fx v0.0.20 archive and executable separately. The [inventory](tui-phase6/receipts/repin-v0.0.20/README.md)
-observed 44 commands and seven key hints. Seven commands lacked a typed scenario.
-Use isolated profiles, a private tmux socket and the guarded loopback fixture.
-[TARGET] Run the changed surfaces and core set
-on the same builds and geometry. Run the full set at each epic preview. Keep raw evidence
-off-repo until scrubbed. For visual changes compare original and xfx captures side by side
-with a per-gap checklist and a comparison sheet. Record coordinates for layout claims.
-A registered scenario, a passing test, a matching frame and an installed build each answer
-different questions. Report unmeasured paths explicitly.
+`scripts/smoke.sh` checks the CLI and the line shell, `scripts/smoke-tui.sh` the terminal scenarios
+including fault injection. The paired sweep runs fx v0.0.21, its archive and executable checked by
+sha256, and xfx on the same scenes: the changed ones on each pull request (`sweep.yml`), all of them
+at each preview (`sweep-full.yml`). A difference that is kept is approved in
+`scripts/fxcap/parity-ledger.toml` by the words that differ, and `scripts/fxcap/test_approvals.py`
+shows for each that a word changed in it is a defect again.
+
+Use isolated profiles, a private tmux socket and the guarded loopback fixture. Keep raw evidence
+off-repo until scrubbed. Record coordinates for layout claims. A registered scenario, a passing test,
+a matching frame and an installed build each answer different questions. Report unmeasured paths.
 
 ## Historical harness specification · Phases 1–3, before v0.2.0
 

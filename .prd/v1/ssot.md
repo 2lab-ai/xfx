@@ -1,6 +1,6 @@
 # xfx 1.0
 
-Status: in-progress
+Status: shipped — v1.0.0
 
 ## Owner requests, 2026-12-21
 

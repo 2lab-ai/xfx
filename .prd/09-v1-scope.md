@@ -1,6 +1,6 @@
 # 1.0 scope: what is built and what is left out
 
-Status: in-progress
+Status: shipped — v1.0.0
 
 Decided 2026-12-22 from three code audits at `b8104173f` and the full sweep of 2026-12-20. It answers the owner's instruction to finish the PRD and to question every item
 ([ssot](v1/ssot.md)). It covers all 43 open [Phase 6](tui-phase6/ssot.md) units, the Phase 4 carries,

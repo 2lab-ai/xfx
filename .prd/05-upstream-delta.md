@@ -1,14 +1,13 @@
 # xfx — Upstream delta
 
-Status: in-progress
+Status: shipped — v1.0.0
 
-## Comparison chain · 2026-12-21
+## Comparison chain · 2026-12-28
 
-[BUNDLE] The original evidence is `580a0c5d`. Phase 4 used `c1db9191`. Phase 5 used
-v0.0.16 (`481104fd`). At `ddc0b7c3` [UPSTREAM.md](../UPSTREAM.md),
-`scripts/fxcap/ci-fetch.sh` and the ledger use v0.0.20 (`1da8221ca`) since #108. The [safety re-baseline](tui-phase6/ssot.md)
-supersedes v0.0.19. See [release observations](tui-phase6/research/delta-v0.0.20.md)
-for the probe results and surfaces that need fresh captures. Track later releases separately.
+The original evidence is `580a0c5d`. Phase 4 used `c1db9191`, Phase 5 v0.0.16 (`481104fd`), Phase 6
+v0.0.20 (`1da8221ca`), and 1.0 uses **v0.0.21** in [UPSTREAM.md](../UPSTREAM.md),
+`scripts/fxcap/ci-fetch.sh` and the ledger. What 1.0 took from v0.0.21 and what it did not is in
+[the scope](09-v1-scope.md).
 
 ## Historical comparison · fx 0.0.5, measured 2026-08-24
 

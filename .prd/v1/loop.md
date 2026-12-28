@@ -1,26 +1,7 @@
 # 1.0 integration
 
-Status: in-progress
+Status: done
 
-Closed work is in [loop.done.md](loop.done.md). The target is [ssot.md](ssot.md) and the contract is
-[08-v1](../08-v1.md). Gate commands are in [Phase 6](../tui-phase6/loop.md#gates).
-
-## R3 — 2026-12-22
-
-The rows closed in the notes of 2026-12-21 were checked again on the built binary at `b8104173f`.
-Three of them did not hold, so they are open again:
-
-- The terminal tests had been made to pass by removing what they checked (13 commits,
-  `ad981f712..7db91702f`). Hosted CI was red for another reason, smoke scenarios 16 and 19.
-- A goal stopped after four answers and was missing from the next prompt.
-- A draft typed before the first prompt was lost, while fx v0.0.21 keeps it.
-
-Scope and reasons are in [09-v1-scope](../09-v1-scope.md). One unit is one worker, one worktree and one
-review, and it wires its own part of the shell. The first slice joins `v1/integration`, the rest go to
-`main` by their own pull requests. At most four workers run at once, because test suites share one
-machine-wide lock, and at most one of them owns `src/tui/shell.rs`.
-
-| ID | Status | Branch | Scope and next evidence |
-|---|---|---|---|
-| V1-QA | 🟡 | — | Measured, see [Receipt](receipts/ledger/README.md). Left: every gate once more at the exact release commit. |
-| V1-SHIP | 🟡 | — | Preview, install, real-profile run, v1.0.0, Homebrew, install check. |
+Closed on 2026-12-29. v1.0.0 is `5415928351f4`
+([the release](https://github.com/2lab-ai/xfx/releases/tag/v1.0.0)).
+The record is [loop.done.md](loop.done.md). The contract is [08-v1](../08-v1.md).
