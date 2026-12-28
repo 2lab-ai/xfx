@@ -1,21 +1,19 @@
 # xfx — Spec
 
-Status: in-progress
+Status: shipped — v1.0.0
 
-## Product contract at `9de0d2c74` · 2026-12-21
+## Product contract at v1.0.0 · 2026-12-28
 
 xfx is an independent Rust terminal coding agent. A developer can inspect a proposed change,
 approve or refuse it, and resume a session while retaining terminal scrollback.
-The current problem is drift between the controls a user sees in a released fx and those they
-can actually use in xfx. Reproduce observable UX, including failure, cancellation and recovery.
+Its controls follow fx v0.0.21 where a person would be worse off without, including failure,
+cancellation and recovery. [What stays different](../docs/parity.md) is listed with its reason.
 Keep xfx's identity and attribution. Copy neither upstream source nor branding.
 
 ### What exists
 
-- [LIVE] [Stable v0.3.0](https://github.com/2lab-ai/xfx/releases/tag/v0.3.0)
-  shipped at `9de0d2c74` (#128). It includes the input and index work.
-  M2-2 has a branch receipt but is missing from that tag. Follow
-  [1.0 acceptance](08-v1.md) and [the active work](v1/loop.md).
+- [LIVE] [Stable v1.0.0](https://github.com/2lab-ai/xfx/releases/tag/v1.0.0) is `541592835`.
+  The contract is [08-v1](08-v1.md), and [the record](v1/loop.done.md) has the receipt of each part.
   Use `build_channel` and `build_revision` from `xfx status --json` to identify a build
   when the same package version appears on multiple channels.
 - [BUNDLE] A bare terminal opens the TUI by default, including slash and file pickers,
@@ -24,10 +22,9 @@ Keep xfx's identity and attribution. Copy neither upstream source nor branding.
   See [the advertised surfaces](../docs/parity.md) and [entry points](02-architecture.md).
 - [RULES] Keep `xfx`, `~/.xfx`, `.xfx.json` and `XFX_*` distinct. Never let project settings
   choose where a prompt is sent. Preserve one-use approvals, fail-closed execution, session
-  compatibility and truthful help. An OS sandbox, direct subscription sign-in, self-updates,
-  live credentials in tests and a new stable release are outside this change.
-- [TARGET] Build [the 1.0 scope](09-v1-scope.md). Changed surfaces follow fx v0.0.21. The
-  full v0.0.21 sweep taken by V1-REPIN is the floor below which no screen may fall.
+  compatibility and truthful help. An OS sandbox, direct subscription sign-in, self-updates and
+  live credentials in tests are not part of xfx.
+- [LIVE] [The 1.0 scope](09-v1-scope.md) says what was built and what was left out, each with its reason.
 
 ### Build identity
 

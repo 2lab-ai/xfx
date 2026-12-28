@@ -1,8 +1,8 @@
 # xfx — Provider architecture
 
-Status: in-progress
+Status: shipped — v1.0.0
 
-**Implemented at `ddc0b7c3` (2026-12-21)** — [BUNDLE] `src/provider/mod.rs` separates
+**Implemented at v1.0.0 (2026-12-28)** — [BUNDLE] `src/provider/mod.rs` separates
 Gateway and llmux, selecting a provider bundle per turn. Profile-only `provider` and
 `models{}` settings support legacy profiles. Use `xfx setup <provider>` on the CLI or
 `/provider` (alias `/setup`) in a session. The llmux credential is keyless on loopback.
@@ -13,24 +13,18 @@ an id as typed when the catalog has no match. See `src/provider/model.rs` and th
 cover denied calls, approval scope, invalid overrides, bounded error reads and
 credential lifetimes. A provider error must remain cancellable while its body stalls.
 
-**Deferred pending a decision.** The binary does not provide Codex and Grok as providers of
+**Left out of 1.0** ([scope](09-v1-scope.md), "Left out"). The binary does not provide Codex and Grok as providers of
 their own. There is no ChatGPT or xAI subscription credential, no OAuth of any kind, no Responses
 wire, and no `login`/`logout` — `docs/parity.md` records `login`, `logout`,
 `Codex / ChatGPT subscription`, `fx login credential` and `stored API key credential` as deferred,
-and they stay deferred until the registration question in §Policy risks is answered. **The current
+and they stay so: llmux holds the accounts. **The
 user-facing route to a `gpt-` or `grok-` model is a llmux daemon that serves it**: those ids arrive
 in llmux's own catalog and are selected like any other, which is one backend's catalog naming them
 rather than a provider inside xfx.
 
-**Phase 6 target.** C5-5 retires the slash alias with guidance to use `/provider`. D1 covers
-the CLI separately. D4/D5 govern cloud access and custom providers. Until decided, exercise
-switching and refusal with the existing two providers and fakes. Verify the chosen provider,
-model and profile after a switch and after a failed catalog load. Preserve the prior selection
-on failure.
-
 **Historical provider design (v0.1.0 → v0.2.0).** The MVS below records its original
 `/setup` terminology and candidate providers. Use [the Phase 6 gates](tui-phase6/ssot.md)
-for pending decisions and [the ledger](../docs/parity.md) for current commands.
+for the decisions of that time and [the ledger](../docs/parity.md) for current commands.
 
 **How to read the rest of this document.** Every section is marked below with which side of that
 line it is on. The **target** sections are kept in full rather than trimmed to what shipped: they
@@ -46,7 +40,7 @@ outranks `docs/parity.md`, which describes the binary.
 | §`/setup` and `/model` | **shipped** for switching, the transaction, the persistence and the catalog browser; **target** for the sign-in/credential/team menu choices and `/logout` |
 | §Profile migration | **shipped** |
 | §MVS order | steps 1–2 **shipped**; 3–5 **target** |
-| §Policy risks | **open**, and it is the gate on step 3 |
+| §Policy risks | the reason that step 3 was left out |
 
 Evidence base: [`research/auth-providers.md`](research/auth-providers.md), read against upstream `fx`
 at **HEAD `ef1d0d0`** — later than xfx's pin `580a0c5d`. Every `file:line` is upstream-relative and

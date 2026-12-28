@@ -1,6 +1,6 @@
 # xfx — The fx parity program
 
-Status: in-progress
+Status: shipped — v1.0.0
 
 Adopted 2026-11-03 after a three-engine review (grok-4.7, gpt-6-astra, fable), unanimous at round 5 (APPROVE-WITH-CHANGES; the changes are folded in below). It replaces the one-off phase plan (Phase 4 at `c1db9191`, then a Phase 5) with a release-tracking program.
 

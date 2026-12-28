@@ -199,3 +199,20 @@ behind the first one was to wait for the next turn. It waits only while the turn
 which the running turn had already taken, so an Escape had nothing to drop. Sent late on purpose, the old case fails with
 the same words. Two cases now put an image in that prompt, which makes it wait whenever it comes. With the drop switched
 off, the one about Escape fails.
+
+## R11 — closed
+
+v1.0.0 is published. The two rows that were still open are closed.
+
+### Closed rows
+
+| ID | Status | Scope | Verification Evidence | Last Measured |
+|---|---|---|---|---|
+| V1-QA | ✅ | Every gate once more at the release commit | CI run 52254954645 on `5415928351f4`: five gates, all success. One earlier attempt of that run was cancelled before a runner was given. The sweep of the same commit, run 52254954572, passed after two such cancels. The full comparison of `a164ef29b`, the same code before the changelog date, was 1,871 of 2,625 across 466 scenarios, and none was worse. | 2026-12-28 |
+| V1-SHIP | ✅ | The preview, an install, a real run, the v1.0.0 release, Homebrew and the install check | [v1.0.0](https://github.com/2lab-ai/xfx/releases/tag/v1.0.0) is `5415928351f4`, with four archives and `SHA256SUMS`. The Homebrew formula is `8417f03`. The installed release reports `xfx 1.0.0 (release 2026-12-28-0815-5415928351f4)`, `build_channel` release, `build_revision` `5415928351f4`. The preview `preview-2026-12-28-125030-52298560103-1-35e41109e121` is `35e41109e`, which changes only the preview epoch. The installed preview reports `xfx 1.0.0 (preview 2026-12-28-1250-35e41109e121)`, `build_channel` preview, `build_revision` `35e41109e121`. On 2026-12-25 a preview of the same code was driven: a goal ran to completion, auto asked before a command and cancelling ran nothing, and `ask --resume` stayed on the provider the session had recorded. | 2026-12-29 |
+
+### Round section
+
+The release commit and the commit that had just passed review have the same tree. The date in the
+changelog is the release day, so the notes cut from it say 2026-12-28. The preview of that version is
+the release plus the epoch line `v1.0.0`, and both channels were installed and identified.

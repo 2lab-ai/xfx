@@ -1,21 +1,17 @@
 # xfx — TUI port
 
-Status: in-progress
+Status: shipped — v1.0.0
 
-## Current surface · 2026-12-21
+## Current surface at v1.0.0 · 2026-12-28
 
-[BUNDLE] In xfx v0.2.0 and at `ddc0b7c3` the TUI is the default with a terminal on both ends.
-`XFX_TUI=0` opts out. The predicate in `src/tui/mod.rs::should_run` takes precedence over
-the original opt-in comments. See [runtime boundaries](02-architecture.md) and
-[implemented surfaces](../docs/parity.md). [TARGET] The Phase 6 acceptance criteria cover
-menus and input, theme and copy, transcript and recovery, sessions, MCP and agents. Pair each
-changed screen with fx v0.0.20 with the matching harness pin. Check cancellation, resizing,
-restoration and untrusted text as well as the happy path.
+The TUI is the default with a terminal on both ends. `XFX_TUI=0` opts out. The predicate in
+`src/tui/mod.rs::should_run` takes precedence over the original opt-in comments below. See
+[runtime boundaries](02-architecture.md) and [implemented surfaces](../docs/parity.md). Screens are
+compared with fx v0.0.21: [the receipt](v1/receipts/ledger/README.md) has the numbers, and
+"What stays different" in the ledger has each difference kept on purpose.
 
-[BUNDLE] [Terminal escaping and split-secret masking](tui-phase6/receipts/t3-1/README.md)
-precede Markdown rendering. Differences in live activity placement and Ctrl+O history
-remain open. #114 handles only part of the file picker contract. Test recent edits,
-prompt mentions and per-file limits together before crediting the full picker.
+[Terminal escaping and split-secret masking](tui-phase6/receipts/t3-1/README.md) precede Markdown
+rendering.
 
 ## Historical design and MVS ladder · Phases 1–3, before v0.2.0
 
