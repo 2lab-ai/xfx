@@ -3915,6 +3915,48 @@ fn ask_advertises_the_whole_registry_in_its_first_request() {
 }
 
 #[test]
+fn the_terminal_leaves_requested_network_commands_to_the_approval_policy() {
+    // A blanket ban in the advertised tool stops the model before xfx can
+    // even ask. Inspect the real request; no command needs to run.
+    for (mode, label) in [("yolo", "full access"), ("auto", "auto"), ("ask", "ask")] {
+        let gateway = FakeGateway::start(vec![Reply::Sse(content_only(&["ok"]))]);
+        let run = Sandbox::new().run(
+            &["ask", "--json", "--no-save", "Open a pull request"],
+            &[
+                ("AI_GATEWAY_API_KEY", TEST_KEY),
+                ("XFX_GATEWAY_URL", &gateway.chat_url()),
+                ("XFX_PERMISSION_MODE", mode),
+            ],
+        );
+        assert_eq!(run.code, Some(0), "{mode}: {}", run.stderr);
+        let body = gateway.only_request().json();
+        let prompt = body["prompt"].to_string();
+        assert!(
+            prompt.contains(&format!("permission mode: {label} (")),
+            "{prompt}"
+        );
+        let terminal = body["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|tool| tool["name"] == "terminal")
+            .expect("the terminal is offered");
+        let text = terminal["description"].as_str().unwrap();
+        assert!(text.contains("approval policy"), "{mode}: {text}");
+        assert!(
+            text.contains("within the scope the user authorized"),
+            "{mode}: {text}"
+        );
+        let (_, excluded) = text.split_once("When NOT to use:").expect("tool limits");
+        assert!(excluded.contains("file tools") && excluded.contains("interactive"));
+        for effect in ["network", "publish", "install", "delete"] {
+            assert!(!excluded.contains(effect), "{mode}: {excluded}");
+        }
+        assert!(text.contains("Respect refusals"), "{mode}: {text}");
+    }
+}
+
+#[test]
 fn ask_reads_a_workspace_file_and_reports_the_call_between_the_deltas() {
     let gateway = FakeGateway::start(vec![
         read_file_reply("c1", "notes.md"),

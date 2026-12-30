@@ -29,7 +29,8 @@
 //! - **Reviewed shell.** `/bin/bash --noprofile --norc -c <command>` in every
 //!   mode -- `/bin/sh -c <command>` where there is no `/bin/bash` -- with the
 //!   exact shell, text, cwd, and environment that were fingerprinted at
-//!   admission. Reachable only through an explicit rule or a human approval.
+//!   admission. Outside full access it needs an allow rule, a session grant
+//!   or the user's approval.
 //!
 //! # What bounds it
 //!
@@ -140,8 +141,9 @@ Operands must be relative, must not contain .., and must not resolve outside the
 Anything else is off the automatic route too. \
 Output is captured, not streamed, and each result has only what is new since the last one, its middle left out past a fixed size. \
 There is no sandbox: an approved command runs with the invoking user's privileges. \
-When to use: build, test, lint, run a server or another agent beside your work, or inspect version control state. \
-When NOT to use: reading or searching files (use the file tools), interactive programs, or anything that publishes, installs, deletes, or reaches the network.";
+When to use: build, test, lint, run a server or another agent beside your work, or work with version control. \
+Commands that publish, install, delete or access the network must be within the scope the user authorized and follow the same approval policy. Respect refusals. \
+When NOT to use: reading or searching files (use the file tools) or running programs that require interactive input.";
 
 pub(crate) const BASH_ONLY_DESCRIPTION: &str = "Your only tool. Action exec runs a command in the workspace. Use it to inspect, search, edit, test and verify results. When useful, write a small helper script in the workspace, test it and reuse it in later commands. Files persist across calls. Shell variables and cwd do not. If a command is still running after yield_time_ms, you get what it printed so far and a session_id, and it keeps running: action wait gets what it prints next, action stop ends it. Never start it again. To run two things at once, start each with its own exec and a short yield_time_ms, then wait for each. Nothing ends a command for taking long unless timeout_ms says so. A command ends with everything it started, & and nohup jobs too, when it exits, when it is stopped, and when the session or xfx ends. It has no terminal and no input. Recognized read-only commands run without a shell, all others in Bash (/bin/sh on a system without /bin/bash). Every command is subject to the current approval policy, once, at exec. Respect refusals. Output is bounded and approved processes are not sandboxed.";
 

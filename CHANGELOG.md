@@ -9,6 +9,13 @@ upstream `fx`.** What is and is not implemented lives in
 
 ## [Unreleased]
 
+### Fixed
+
+- xfx no longer tells the model never to use the terminal for a command that publishes,
+  installs, deletes or uses the network. A model that followed that turned down a release
+  or an install you had asked for, even in full access. Such a command now goes through
+  your permission mode and rules, like any other.
+
 ## [1.0.0] - 2026-12-28
 
 xfx keeps working on a task until it is done. A busy provider, a lost connection, a long
