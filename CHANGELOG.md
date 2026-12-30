@@ -12,9 +12,9 @@ upstream `fx`.** What is and is not implemented lives in
 ### Fixed
 
 - xfx no longer tells the model never to use the terminal for a command that publishes,
-  installs, deletes or uses the network. A model that followed that turned down a pull
-  request you had asked for, whatever the permission mode. Such a command now goes
-  through your permission mode and rules, like any other.
+  installs, deletes or uses the network. A model that followed that turned down a release
+  or an install you had asked for, even in full access. Such a command now goes through
+  your permission mode and rules, like any other.
 
 ## [1.0.0] - 2026-12-28
 
