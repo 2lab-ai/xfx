@@ -7891,6 +7891,12 @@ fn quitting_with_a_usage_fetch_in_flight_cancels_it_and_exits_promptly() {
         &["fetching\u{2026}", "  fetching usage from AI Gateway"],
         &[],
     );
+    // The screen says so as the fetch starts, before its request arrives.
+    let deadline = Instant::now() + WAIT;
+    while report_gets(&gateway).is_empty() {
+        assert!(Instant::now() < deadline, "the fetch asked nothing");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
     assert_eq!(report_gets(&gateway).len(), 1);
     // Closed, the fetch runs on (`usage.zig:300-304@481104fd`); quitting
     // stops it.
